@@ -504,7 +504,8 @@ export async function auditFolderStructure(params: {
     } else if (type === 'delete_empty') {
       const folderId = String(raw.folderId || '').trim();
       const f = byId.get(folderId);
-      if (!f || f.totalCount > 0) continue;
+      const isProtected = /^(阅读清单|稍后阅读|Reading List)$/i.test(f?.title || '');
+      if (!f || f.totalCount > 0 || isProtected) continue;
       const k = `del:${folderId}`;
       if (seenKey.has(k)) continue;
       seenKey.add(k);
@@ -559,8 +560,9 @@ export async function auditFolderStructure(params: {
     }
   }
 
-  // 兜底补充遗漏的纯空目录建议
+  // 兜底补充遗漏的纯空目录建议（跳过稍后阅读等内置语义目录）
   for (const f of folders) {
+    if (/^(阅读清单|稍后阅读|Reading List)$/i.test(f.title)) continue;
     if (f.totalCount === 0 && !seenKey.has(`del:${f.id}`)) {
       seenKey.add(`del:${f.id}`);
       suggestions.push({
@@ -656,4 +658,69 @@ export async function semanticSearchBookmarks({
   }
 
   return hits;
+}
+
+export interface AiSmartImportItem {
+  title: string;
+  url: string;
+  folderPath: string;
+}
+
+/**
+ * 智能导入 AI 解析：将任意格式的文本（聊天记录、笔记、纯网址、非规范文档）提取为
+ * 规范标题 + 链接，并结合用户现有目录推荐归类路径。
+ */
+export async function parseImportTextWithAi({
+  ai,
+  rawText,
+  existingFolders,
+  signal,
+}: {
+  ai: AiConfig;
+  rawText: string;
+  existingFolders: string[];
+  signal?: AbortSignal;
+}): Promise<AiSmartImportItem[]> {
+  const clipped = rawText.trim().slice(0, 14000);
+  if (!clipped) return [];
+
+  const folderList = existingFolders.length
+    ? existingFolders.slice(0, 80).join('\n')
+    : '（当前暂无分组，可按主题建议 1~2 级简洁中文分组名，如「开发 / 工具」）';
+
+  const systemPrompt = [
+    '你是浏览器书签整理专家，需要从用户粘贴的任意文本（可能是笔记、聊天记录、Markdown、链接列表等）中提取所有有效的 http/https 书签并完成命名和分类。',
+    '',
+    '规则：',
+    '1. 只保留原文中真实出现的 http/https 链接，绝不编造或篡改 URL，同一 URL 去重保留一条。',
+    '2. title 要简洁清晰（4~24 字，去掉“首页/官网/欢迎访问”等套话；若原文没写标题，根据上下文与域名拟定清晰名称）。',
+    '3. folderPath 优先复用【现有目录】中完全一致的路径；都不合适时，建议简洁的 1~2 级中文路径（如「效率 / 工具」）；无法归类填「未分组」。',
+    '4. 严格输出 JSON：{"items":[{"title":"...","url":"https://...","folderPath":"开发 / 工具"}]}。',
+  ].join('\n');
+
+  const { data } = await callDeepSeekJson<{
+    items?: Array<{ title?: string; url?: string; folderPath?: string }>;
+  }>(
+    ai,
+    [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: `现有目录：\n${folderList}\n\n待解析内容：\n${clipped}`,
+      },
+    ],
+    { maxTokens: 3200, timeoutMs: 30000, signal },
+  );
+
+  const seen = new Set<string>();
+  const out: AiSmartImportItem[] = [];
+  for (const row of Array.isArray(data.items) ? data.items : []) {
+    const url = String(row?.url || '').trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const title = String(row?.title || '').trim().slice(0, 48) || url;
+    const folderPath = String(row?.folderPath || '').trim() || '未分组';
+    out.push({ title, url, folderPath });
+  }
+  return out;
 }

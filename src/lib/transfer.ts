@@ -67,8 +67,8 @@ export function buildExportData(
   };
 }
 
-export function downloadJson(data: unknown, filename: string): void {
-  const blob = new Blob([`${JSON.stringify(data, null, 2)}\n`], { type: 'application/json;charset=utf-8' });
+export function downloadText(content: string, filename: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -79,14 +79,130 @@ export function downloadJson(data: unknown, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function exportRoot(rootId: string, favoriteIds: string[]): Promise<ExportData> {
+export function downloadJson(data: unknown, filename: string): void {
+  downloadText(`${JSON.stringify(data, null, 2)}\n`, filename, 'application/json;charset=utf-8');
+}
+
+function escapeMdTitle(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ').replace(/([\[\]])/g, '\\$1').trim();
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function unescapeHtml(text: string): string {
+  return text
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+/** 将导出数据序列化为人类可读、且可无损导回的 Markdown 文档。 */
+export function exportAsMarkdown(data: ExportData): string {
+  const lines: string[] = [];
+
+  if (data.loose.length > 0) {
+    lines.push('## 我的收藏', '');
+    for (const item of data.loose) {
+      lines.push(`- [${escapeMdTitle(item.title || hostOf(item.url))}](${item.url})`);
+    }
+    lines.push('');
+  }
+
+  const walk = (folders: ExportFolder[], level: number) => {
+    const prefix = '#'.repeat(Math.min(level, 6));
+    for (const folder of folders) {
+      lines.push(`${prefix} ${folder.title.trim() || '未命名'}`, '');
+      for (const item of folder.items) {
+        lines.push(`- [${escapeMdTitle(item.title || hostOf(item.url))}](${item.url})`);
+      }
+      if (folder.items.length > 0) lines.push('');
+      if (folder.children?.length) walk(folder.children, level + 1);
+    }
+  };
+  walk(data.folders, 2);
+
+  return `${lines.join('\n').trim()}\n`;
+}
+
+/** 将导出数据序列化为标准 Netscape Bookmark HTML（Edge / Chrome / Firefox 通用）。 */
+export function exportAsHtml(data: ExportData): string {
+  const lines: string[] = [
+    '<!DOCTYPE NETSCAPE-Bookmark-file-1>',
+    '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">',
+    '<TITLE>Bookmarks</TITLE>',
+    '<H1>Bookmarks</H1>',
+    '<DL><p>',
+  ];
+
+  for (const item of data.loose) {
+    lines.push(`    <DT><A HREF="${escapeHtml(item.url)}">${escapeHtml(item.title)}</A>`);
+  }
+
+  const walk = (folders: ExportFolder[], indent: number) => {
+    const pad = '    '.repeat(indent);
+    for (const folder of folders) {
+      lines.push(`${pad}<DT><H3>${escapeHtml(folder.title)}</H3>`);
+      lines.push(`${pad}<DL><p>`);
+      for (const item of folder.items) {
+        lines.push(`${pad}    <DT><A HREF="${escapeHtml(item.url)}">${escapeHtml(item.title)}</A>`);
+      }
+      if (folder.children?.length) walk(folder.children, indent + 1);
+      lines.push(`${pad}</DL><p>`);
+    }
+  };
+  walk(data.folders, 1);
+
+  lines.push('</DL><p>', '');
+  return lines.join('\n');
+}
+
+export async function readRootExportData(rootId: string, favoriteIds: string[]): Promise<ExportData> {
   if (!hasExt) throw new Error('当前非扩展环境，无法读取书签');
   const [treeRoot] = await chrome.bookmarks.getTree();
   const rootNode = findNode(treeRoot, rootId) || (treeRoot.children || [])[0];
   if (!rootNode) throw new Error('未找到数据源目录');
-  const data = buildExportData(rootNode, favoriteIds);
+  return buildExportData(rootNode, favoriteIds);
+}
+
+export async function exportRoot(rootId: string, favoriteIds: string[]): Promise<ExportData> {
+  const data = await readRootExportData(rootId, favoriteIds);
   downloadJson(data, `neattab-bookmarks-${dateStamp(false)}.json`);
   return data;
+}
+
+export function downloadExportData(data: ExportData, format: 'json' | 'md' | 'html'): void {
+  const stamp = dateStamp(false);
+  if (format === 'md') {
+    downloadText(exportAsMarkdown(data), `neattab-bookmarks-${stamp}.md`, 'text/markdown;charset=utf-8');
+    return;
+  }
+  if (format === 'html') {
+    downloadText(exportAsHtml(data), `neattab-bookmarks-${stamp}.html`, 'text/html;charset=utf-8');
+    return;
+  }
+  downloadJson(data, `neattab-bookmarks-${stamp}.json`);
+}
+
+export function exportDataToParsedImport(data: ExportData): ParsedImportData {
+  const mapFolder = (f: ExportFolder): ParsedImportFolder => ({
+    title: f.title,
+    items: f.items.map((it) => ({ title: it.title, url: it.url })),
+    children: (f.children || []).map(mapFolder),
+  });
+  return {
+    loose: data.loose.map((it) => ({ title: it.title, url: it.url })),
+    folders: data.folders.map(mapFolder),
+    favorites: [...data.favorites],
+    hasFavorites: true,
+  };
 }
 
 export function extractJsonText(raw: string): string {
@@ -203,6 +319,297 @@ export function parseImportText(rawText: string): ParseImportResult {
     data: { loose, folders, favorites, hasFavorites },
     stats: { topCount: folders.length, subCount, itemCount, favCount: favorites.length, skipped },
   };
+}
+
+export type DetectedImportFormat = 'json' | 'html' | 'markdown' | 'freetext';
+
+function computeParsedStats(data: ParsedImportData, skipped = 0): ParseImportStats {
+  let subCount = 0;
+  let itemCount = data.loose.length;
+
+  const walk = (list: ParsedImportFolder[], depth: number) => {
+    for (const f of list) {
+      if (depth >= 2) subCount += 1;
+      itemCount += f.items.length;
+      walk(f.children, depth + 1);
+    }
+  };
+  walk(data.folders, 1);
+
+  return {
+    topCount: data.folders.length,
+    subCount,
+    itemCount,
+    favCount: data.favorites.length,
+    skipped,
+  };
+}
+
+/** 解析 Edge / Chrome / Firefox 导出的标准 Netscape 书签 HTML。 */
+export function parseBrowserHtml(html: string): ParseImportResult {
+  const tokenRe = /<h3\b[^>]*>([\s\S]*?)<\/h3>|<a\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>|(<dl\b[^>]*>)|(<\/dl>)/gi;
+  const rootFolders: ParsedImportFolder[] = [];
+  const loose: ExportBookmark[] = [];
+  const stack: ParsedImportFolder[] = [];
+  let pendingFolder: ParsedImportFolder | null = null;
+  let dlDepth = 0;
+  let skipped = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(html)) !== null) {
+    const [, h3Inner, hrefDouble, hrefSingle, aInner, dlOpen, dlClose] = match;
+
+    if (h3Inner !== undefined) {
+      const title = unescapeHtml(h3Inner.replace(/<[^>]+>/g, '')).trim() || '未命名';
+      pendingFolder = { title, items: [], children: [] };
+      continue;
+    }
+
+    if (dlOpen !== undefined) {
+      dlDepth += 1;
+      if (pendingFolder) {
+        if (stack.length > 0) stack[stack.length - 1].children.push(pendingFolder);
+        else rootFolders.push(pendingFolder);
+        stack.push(pendingFolder);
+        pendingFolder = null;
+      }
+      continue;
+    }
+
+    if (dlClose !== undefined) {
+      if (dlDepth > 0) dlDepth -= 1;
+      if (stack.length > 0 && stack.length >= dlDepth) {
+        stack.pop();
+      }
+      pendingFolder = null;
+      continue;
+    }
+
+    const rawUrl = unescapeHtml((hrefDouble ?? hrefSingle ?? '').trim());
+    if (!isHttpUrl(rawUrl)) {
+      skipped += 1;
+      continue;
+    }
+    const title = unescapeHtml((aInner || '').replace(/<[^>]+>/g, '')).trim() || hostOf(rawUrl) || rawUrl;
+    const bookmark: ExportBookmark = { title, url: rawUrl };
+    if (stack.length > 0) stack[stack.length - 1].items.push(bookmark);
+    else loose.push(bookmark);
+  }
+
+  // 若只有一个常见浏览器顶层壳目录（如“收藏夹栏”/“书签栏”），自动展开其内容
+  let finalFolders = rootFolders;
+  let finalLoose = loose;
+  if (
+    rootFolders.length === 1 &&
+    loose.length === 0 &&
+    /^(收藏夹栏|书签栏|Bookmarks bar|Favorites bar)$/i.test(rootFolders[0].title)
+  ) {
+    finalLoose = rootFolders[0].items;
+    finalFolders = rootFolders[0].children;
+  }
+
+  const data: ParsedImportData = {
+    loose: finalLoose,
+    folders: finalFolders,
+    favorites: [],
+    hasFavorites: false,
+  };
+  const stats = computeParsedStats(data, skipped);
+  if (stats.itemCount === 0 && stats.topCount === 0) {
+    return { ok: false, error: '未在 HTML 中识别到有效的书签链接' };
+  }
+  return { ok: true, data, stats };
+}
+
+/** 解析带标题层级或列表链接的 Markdown 书签文本。 */
+export function parseMarkdownBookmarks(md: string): ParseImportResult {
+  const lines = String(md || '').split(/\r?\n/);
+  const folders: ParsedImportFolder[] = [];
+  const loose: ExportBookmark[] = [];
+  const favorites: string[] = [];
+  const stack: Array<{ level: number; folder: ParsedImportFolder | null; isLooseBucket: boolean }> = [];
+  let skipped = 0;
+
+  const headingRe = /^\s*(#{1,6})\s+(.+?)\s*#*\s*$/;
+  const mdLinkRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+
+  for (const line of lines) {
+    const hMatch = line.match(headingRe);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const title = hMatch[2].trim();
+      while (stack.length > 0 && stack[stack.length - 1].level >= level) {
+        stack.pop();
+      }
+      if (stack.length === 0 && /^(我的收藏|未分组)$/.test(title)) {
+        stack.push({ level, folder: null, isLooseBucket: true });
+      } else {
+        const folder: ParsedImportFolder = { title: title || '未命名', items: [], children: [] };
+        const parent = stack[stack.length - 1]?.folder || null;
+        if (parent) parent.children.push(folder);
+        else folders.push(folder);
+        stack.push({ level, folder, isLooseBucket: false });
+      }
+      continue;
+    }
+
+    mdLinkRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = mdLinkRe.exec(line)) !== null) {
+      const rawUrl = m[2].trim().replace(/[.,;!?]+$/, '');
+      if (!isHttpUrl(rawUrl)) {
+        skipped += 1;
+        continue;
+      }
+      const title = m[1].replace(/\\([\[\]])/g, '$1').trim() || hostOf(rawUrl) || rawUrl;
+      const top = stack[stack.length - 1];
+      if (top?.folder) {
+        top.folder.items.push({ title, url: rawUrl });
+      } else {
+        loose.push({ title, url: rawUrl });
+        if (top?.isLooseBucket && !favorites.includes(rawUrl)) {
+          favorites.push(rawUrl);
+        }
+      }
+    }
+  }
+
+  const data: ParsedImportData = {
+    loose,
+    folders,
+    favorites,
+    hasFavorites: favorites.length > 0,
+  };
+  const stats = computeParsedStats(data, skipped);
+  if (stats.itemCount === 0 && stats.topCount === 0) {
+    return { ok: false, error: '未在 Markdown 中识别到有效的书签链接' };
+  }
+  return { ok: true, data, stats };
+}
+
+/** 从任意自由文本（聊天记录、备忘录、纯链接清单等）中离线提取 URL。 */
+export function parseLooseUrls(text: string): ParseImportResult {
+  const lines = String(text || '').split(/\r?\n/);
+  const urlRe = /https?:\/\/[^\s<>"')\]，。；、！？]+/gi;
+  const seen = new Set<string>();
+  const loose: ExportBookmark[] = [];
+
+  for (const line of lines) {
+    urlRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = urlRe.exec(line)) !== null) {
+      const url = m[0].replace(/[.,;:!?)]+$/, '');
+      if (!isHttpUrl(url) || seen.has(url)) continue;
+      seen.add(url);
+
+      // 优先取链接前的简短说明作为临时标题，否则回退为域名
+      const before = line
+        .slice(0, m.index)
+        .replace(/^[\s\-*•\d.)]+/, '')
+        .replace(/[:：\-\s]+$/, '')
+        .trim();
+      const title = before && before.length <= 40 ? before : hostOf(url) || url;
+      loose.push({ title, url });
+    }
+  }
+
+  const data: ParsedImportData = {
+    loose,
+    folders: [],
+    favorites: [],
+    hasFavorites: false,
+  };
+  const stats = computeParsedStats(data, 0);
+  if (stats.itemCount === 0) {
+    return { ok: false, error: '未在内容中发现 http/https 链接，可粘贴带网址的文本或选择书签文件' };
+  }
+  return { ok: true, data, stats };
+}
+
+/** 自动识别输入格式（JSON / 浏览器 HTML / Markdown / 自由文本）并执行本地解析。 */
+export function detectAndParseImport(rawText: string): {
+  format: DetectedImportFormat;
+  result: ParseImportResult;
+} {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    return { format: 'freetext', result: { ok: false, error: '请拖入书签文件或直接粘贴任意含链接的文本' } };
+  }
+
+  const cleaned = extractJsonText(trimmed);
+  if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+    const jsonRes = parseImportText(trimmed);
+    if (jsonRes.ok) return { format: 'json', result: jsonRes };
+    // 如果看起来是完整 JSON 但解析失败，直接返回 JSON 错误；若只是含方括号的 Markdown 链接则继续判断
+    if (cleaned.startsWith('{') || /^\[\s*\{/.test(cleaned)) {
+      return { format: 'json', result: jsonRes };
+    }
+  }
+
+  if (/NETSCAPE-Bookmark-file|<dt>\s*<(a|h3)\b|<a\b[^>]*href\s*=/i.test(trimmed)) {
+    return { format: 'html', result: parseBrowserHtml(trimmed) };
+  }
+
+  if (/\[[^\]]+\]\(https?:\/\/[^\s)]+\)/.test(trimmed)) {
+    return { format: 'markdown', result: parseMarkdownBookmarks(trimmed) };
+  }
+
+  return { format: 'freetext', result: parseLooseUrls(trimmed) };
+}
+
+/** 将 AI 解析输出的带路径书签列表组装为嵌套的 ParsedImportData 树。 */
+export function buildParsedImportFromPathItems(
+  items: Array<{ title: string; url: string; folderPath: string }>,
+): ParseImportResult {
+  const loose: ExportBookmark[] = [];
+  const folders: ParsedImportFolder[] = [];
+  const seen = new Set<string>();
+
+  const ensureFolder = (segments: string[]): ParsedImportFolder => {
+    let list = folders;
+    let current!: ParsedImportFolder;
+    for (const seg of segments) {
+      let found = list.find((f) => f.title === seg);
+      if (!found) {
+        found = { title: seg, items: [], children: [] };
+        list.push(found);
+      }
+      current = found;
+      list = found.children;
+    }
+    return current;
+  };
+
+  for (const row of items) {
+    const url = String(row.url || '').trim();
+    if (!isHttpUrl(url) || seen.has(url)) continue;
+    seen.add(url);
+
+    const title = String(row.title || '').trim() || hostOf(url) || url;
+    const rawPath = String(row.folderPath || '').trim();
+    const segments = rawPath
+      .split(/\s*\/\s*/)
+      .map((s) => s.trim())
+      .filter((s) => s && s !== '未分组' && s !== '根目录');
+
+    if (segments.length === 0) {
+      loose.push({ title, url });
+    } else {
+      ensureFolder(segments).items.push({ title, url });
+    }
+  }
+
+  const data: ParsedImportData = {
+    loose,
+    folders,
+    favorites: [],
+    hasFavorites: false,
+  };
+  const stats = computeParsedStats(data, 0);
+  if (stats.itemCount === 0) {
+    return { ok: false, error: 'AI 未从内容中提取到有效书签链接' };
+  }
+  return { ok: true, data, stats };
 }
 
 function indexExistingBookmarks(

@@ -632,8 +632,7 @@ export function PopupApp() {
               </NativeSelect>
               <Button
                 variant="outline"
-                size="sm"
-                className="h-9 px-2.5 shrink-0"
+                className="px-2.5 shrink-0"
                 title="新建一级分组"
                 onClick={() => {
                   setNewFolderOpen((v) => !v);

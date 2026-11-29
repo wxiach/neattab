@@ -60,7 +60,7 @@ function sortDuplicateEntries(entries: DuplicateEntry[]): DuplicateEntry[] {
  * - 根目录中同 URL 出现 >= 2 份视为根目录重复。
  */
 export function scanDuplicateBookmarks(rootNode: chrome.bookmarks.BookmarkTreeNode): DuplicateScanResult {
-  const rootLabel = `${rootNode.title || '收藏夹栏'}（根目录）`;
+  const rootLabel = '我的收藏';
   const looseByUrl = new Map<string, DuplicateEntry[]>();
   const looseUrlSet = new Set<string>();
   const folderByUrl = new Map<string, DuplicateEntry[]>();

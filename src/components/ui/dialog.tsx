@@ -44,12 +44,12 @@ export function DialogHeader({
   return (
     <div
       className={cn(
-        'flex items-center justify-between gap-3 px-5 py-3.5 border-b border-line',
+        'flex items-center justify-between gap-3 px-5 py-3 border-b border-line',
         className,
       )}
     >
       <div className="flex items-center gap-2.5 min-w-0">
-        <BaseDialog.Title className="m-0 text-[15px] font-semibold text-ink truncate">
+        <BaseDialog.Title className="m-0 text-[14px] font-semibold text-ink truncate">
           {title}
         </BaseDialog.Title>
         {extra}
@@ -58,9 +58,9 @@ export function DialogHeader({
         onClick={onClose}
         aria-label="关闭"
         title="关闭（Esc）"
-        className="inline-flex items-center justify-center w-8 h-8 border border-transparent text-ink2 hover:bg-background hover:border-line hover:text-ink cursor-pointer transition-colors"
+        className="inline-flex items-center justify-center w-7 h-7 border border-transparent text-ink2 hover:bg-background hover:border-line hover:text-ink cursor-pointer transition-colors"
       >
-        <X className="w-4 h-4" />
+        <X className="w-3.5 h-3.5" />
       </BaseDialog.Close>
     </div>
   );

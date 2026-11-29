@@ -1,15 +1,14 @@
-import { useMemo, useState } from 'react';
-import { FolderGit2, Sparkles } from 'lucide-react';
-import { Dialog, DialogHeader, DialogPopup } from '@/components/ui/dialog';
-import { Button } from '@/components/ui/button';
-import { BookmarkOrganizeTab } from '@/components/batch/BookmarkOrganizeTab';
-import { FolderAuditTab } from '@/components/batch/FolderAuditTab';
-import { isAiReady } from '@/lib/ai';
+import { useEffect, useMemo, useState } from 'react';
+import { History, Sparkles, X } from 'lucide-react';
+import { Dialog, DialogClose, DialogPopup } from '@/components/ui/dialog';
+import { UnifiedOrganizeTab } from '@/components/batch/UnifiedOrganizeTab';
+import { SnapshotsTab } from '@/components/batch/SnapshotsTab';
 import {
   collectAuditFolders,
   collectFlatFolders,
   collectScopeItems,
 } from '@/lib/batchApply';
+import type { ImportResult } from '@/lib/transfer';
 import type { AiConfig, BookmarkItem, FolderNode } from '@/lib/types';
 import { cn } from '@/lib/cn';
 
@@ -24,6 +23,9 @@ export function BatchRenameDialog({
   currentFolderId,
   onOpenAiSettings,
   onApplied,
+  onImported,
+  onRestored,
+  onFlash,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -34,7 +36,10 @@ export function BatchRenameDialog({
   favorites: string[];
   currentFolderId: string;
   onOpenAiSettings: () => void;
-  onApplied: (count: number) => void;
+  onApplied: (summary: string) => void;
+  onImported: (res: ImportResult) => void;
+  onRestored: (nextFavorites: string[]) => void;
+  onFlash: (msg: string) => void;
 }) {
   const flatFolders = useMemo(() => collectFlatFolders(tops), [tops]);
   const auditFolders = useMemo(() => collectAuditFolders(tops), [tops]);
@@ -43,55 +48,35 @@ export function BatchRenameDialog({
     [tops, loose, rootId, currentFolderId],
   );
 
-  const [modeTab, setModeTab] = useState<'bookmarks' | 'structure'>('bookmarks');
+  const [tab, setTab] = useState<'organize' | 'snapshots'>('organize');
   const [busy, setBusy] = useState(false);
 
-  const aiConfigured = isAiReady(ai);
-
-  const handleDone = (count: number) => {
-    onOpenChange(false);
-    onApplied(count);
-  };
+  useEffect(() => {
+    if (open) setTab('organize');
+  }, [open]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogPopup className="max-w-[860px] h-[min(650px,calc(100vh-48px))] flex flex-col overflow-hidden">
-        <DialogHeader title="AI 智能整理" />
+      <DialogPopup className="max-w-[860px] h-[min(640px,calc(100vh-48px))] flex flex-col overflow-hidden">
+        {/* 唯一顶栏：与全站弹窗统一的 48px / 14px 标题 */}
+        <div className="flex-none flex items-center justify-between gap-4 px-5 h-12 border-b border-line bg-surface">
+          <div className="flex items-center gap-3 h-full">
+            <span className="text-[14px] font-semibold tracking-[-0.01em] text-ink">智能整理</span>
+            <span aria-hidden="true" className="w-px h-3.5 bg-line2" />
 
-        {!aiConfigured ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-3">
-            <Sparkles className="w-7 h-7 text-accent" />
-            <p className="m-0 text-sm font-semibold text-ink">尚未启用 AI 模型</p>
-            <p className="m-0 max-w-[380px] text-[12.5px] leading-relaxed text-ink2">
-              请先在「系统设置 → 模型配置」中填写 API Key 并开启开关，即可使用批量整理与目录体检。
-            </p>
-            <Button
-              className="mt-2"
-              onClick={() => {
-                onOpenChange(false);
-                onOpenAiSettings();
-              }}
-            >
-              前往模型配置
-            </Button>
-          </div>
-        ) : (
-          <>
-            <div className="flex items-center border-b border-line bg-background px-5 gap-1">
+            <div className="flex items-center gap-1 h-full">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setModeTab('bookmarks')}
+                onClick={() => setTab('organize')}
                 className={cn(
-                  'relative h-10 px-3 text-[13px] font-sans cursor-pointer transition-colors disabled:opacity-50',
-                  modeTab === 'bookmarks' ? 'text-ink font-semibold' : 'text-ink2 hover:text-ink',
+                  'relative h-full px-2.5 inline-flex items-center gap-1.5 text-[12.5px] cursor-pointer transition-colors disabled:opacity-50',
+                  tab === 'organize' ? 'text-ink font-semibold' : 'text-ink2 hover:text-ink',
                 )}
               >
-                <span className="inline-flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  书签整理（重命名 / 归类）
-                </span>
-                {modeTab === 'bookmarks' && (
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>整理</span>
+                {tab === 'organize' && (
                   <span className="absolute left-0 right-0 bottom-0 h-0.5 bg-accent" />
                 )}
               </button>
@@ -99,48 +84,70 @@ export function BatchRenameDialog({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setModeTab('structure')}
+                onClick={() => setTab('snapshots')}
                 className={cn(
-                  'relative h-10 px-3 text-[13px] font-sans cursor-pointer transition-colors disabled:opacity-50',
-                  modeTab === 'structure' ? 'text-ink font-semibold' : 'text-ink2 hover:text-ink',
+                  'relative h-full px-2.5 inline-flex items-center gap-1.5 text-[12.5px] cursor-pointer transition-colors disabled:opacity-50',
+                  tab === 'snapshots' ? 'text-ink font-semibold' : 'text-ink2 hover:text-ink',
                 )}
               >
-                <span className="inline-flex items-center gap-1.5">
-                  <FolderGit2 className="w-3.5 h-3.5" />
-                  目录体检（合并 / 清理 / 改名 / 拆分）
-                </span>
-                {modeTab === 'structure' && (
+                <History className="w-3.5 h-3.5" />
+                <span>历史快照</span>
+                {tab === 'snapshots' && (
                   <span className="absolute left-0 right-0 bottom-0 h-0.5 bg-accent" />
                 )}
               </button>
             </div>
+          </div>
 
-            {modeTab === 'bookmarks' ? (
-              <BookmarkOrganizeTab
-                open={open}
-                ai={ai}
-                rootId={rootId}
-                scopes={scopes}
-                flatFolders={flatFolders}
-                busy={busy}
-                onBusyChange={setBusy}
-                onCancel={() => onOpenChange(false)}
-                onApplied={handleDone}
-              />
-            ) : (
-              <FolderAuditTab
-                open={open}
-                ai={ai}
-                rootId={rootId}
-                favorites={favorites}
-                auditFolders={auditFolders}
-                busy={busy}
-                onBusyChange={setBusy}
-                onCancel={() => onOpenChange(false)}
-                onApplied={handleDone}
-              />
-            )}
-          </>
+          <DialogClose
+            aria-label="关闭"
+            title="关闭（Esc）"
+            className="inline-flex items-center justify-center w-7 h-7 border border-transparent text-ink2 hover:bg-background hover:border-line hover:text-ink cursor-pointer transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </DialogClose>
+        </div>
+
+        {tab === 'organize' ? (
+          <UnifiedOrganizeTab
+            open={open}
+            ai={ai}
+            rootId={rootId}
+            tops={tops}
+            loose={loose}
+            favorites={favorites}
+            scopes={scopes}
+            flatFolders={flatFolders}
+            auditFolders={auditFolders}
+            busy={busy}
+            onBusyChange={setBusy}
+            onOpenAiSettings={() => {
+              onOpenChange(false);
+              onOpenAiSettings();
+            }}
+            onCancel={() => onOpenChange(false)}
+            onApplied={(summary) => {
+              onOpenChange(false);
+              onApplied(summary);
+            }}
+            onReplaced={(res) => {
+              onOpenChange(false);
+              onImported(res);
+            }}
+          />
+        ) : (
+          <SnapshotsTab
+            open={open}
+            rootId={rootId}
+            favorites={favorites}
+            busy={busy}
+            onBusyChange={setBusy}
+            onRestored={(nextFavs) => {
+              onOpenChange(false);
+              onRestored(nextFavs);
+            }}
+            onFlash={onFlash}
+          />
         )}
       </DialogPopup>
     </Dialog>

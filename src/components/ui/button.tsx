@@ -21,10 +21,10 @@ const buttonVariants = cva(
           'border-0 bg-transparent text-ink3 underline underline-offset-4 decoration-line3 hover:text-ink p-0 h-auto',
       },
       size: {
-        xs: 'h-7 px-2.5 text-xs',
-        sm: 'h-8 px-3 text-xs',
-        default: 'h-[34px] px-3.5 text-[12.5px]',
-        icon: 'h-8 w-8 p-0',
+        xs: 'h-[26px] px-2 text-xs',
+        sm: 'h-[30px] px-2.5 text-xs',
+        default: 'h-8 px-3 text-[12.5px]',
+        icon: 'h-[30px] w-[30px] p-0',
       },
     },
     defaultVariants: {

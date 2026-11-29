@@ -18,16 +18,32 @@ import {
   scanDuplicateBookmarks,
 } from '../src/lib/dedup.ts';
 import {
+  applyExternalImports,
   applyFolderAudit,
+  buildExistingUrlPathMap,
+  buildExternalCandidates,
+  collectFlatFolders,
   collectScopeItems,
+  NEW_FOLDER_PREFIX,
 } from '../src/lib/batchApply.ts';
 import { classifyIconPixels } from '../src/lib/iconTone.ts';
 import { damerauDistance, searchBookmarks, type SearchableBookmark } from '../src/lib/search.ts';
 import {
   applyImport,
   buildExportData,
+  buildParsedImportFromPathItems,
+  detectAndParseImport,
+  exportAsHtml,
+  exportAsMarkdown,
+  parseBrowserHtml,
   parseImportText,
+  parseMarkdownBookmarks,
 } from '../src/lib/transfer.ts';
+import {
+  appendSnapshotList,
+  countExportStats,
+  type BookmarkSnapshot,
+} from '../src/lib/snapshots.ts';
 
 // 1. URL parsing & page kind detection tests
 const u1 = parseUrl('https://www.v2ex.com/t/1259639#reply105');
@@ -422,14 +438,12 @@ const batchSeedRoot: Node = {
 const batchBuilt = buildRootTree(batchSeedRoot);
 const batchScopes = collectScopeItems(batchBuilt.tops, batchBuilt.loose, '1', '__all__');
 const allScope = batchScopes.find((s) => s.id === '__all__')!;
-const favScope = batchScopes.find((s) => s.id === '__favorites__')!;
 
-// Root favorite copy ('rf1') must never appear in AI organize scope
+// All root bookmarks ('我的收藏', including both copies 'rf1' and root-only 'rl1') MUST never be moved/touched by AI organize
 assert.equal(allScope.items.some((it) => it.id === 'rf1'), false);
-assert.equal(allScope.items.some((it) => it.id === 'rl1'), true);
+assert.equal(allScope.items.some((it) => it.id === 'rl1'), false);
 assert.equal(allScope.items.some((it) => it.id === 'bm1'), true);
-assert.equal(favScope.items.some((it) => it.id === 'rf1'), false);
-assert.equal(favScope.items.some((it) => it.id === 'bm1'), true);
+assert.equal(allScope.items.some((it) => it.id === 'bm2'), true);
 
 const batchMock = createRootCopyMock(batchSeedRoot);
 (globalThis as unknown as { chrome: unknown }).chrome = batchMock.api;
@@ -542,4 +556,174 @@ const aiLocalHits = searchBookmarks(searchFixtures, 'ai').map((m) => m.item.id);
 assert.deepEqual(aiLocalHits, ['s6']);
 
 console.log('PASS search fuzzy typo/transposition, abbreviation, pinyin, precision & folder-path ranking');
+
+// 8. Multi-format import/export (Markdown, Browser HTML, Free Text, AI path tree) tests
+const sampleExport = {
+  version: 1,
+  root: '收藏夹栏',
+  exportedAt: '2026-11-29T00:00:00.000Z',
+  favorites: ['https://github.com/'],
+  loose: [{ title: 'GitHub', url: 'https://github.com/' }],
+  folders: [
+    {
+      title: '开发',
+      items: [{ title: 'Vite', url: 'https://vite.dev/' }],
+      children: [
+        {
+          title: '组件',
+          items: [{ title: 'Base UI', url: 'https://base-ui.com/' }],
+        },
+      ],
+    },
+  ],
+};
+
+// Markdown roundtrip
+const mdOut = exportAsMarkdown(sampleExport);
+const mdDetected = detectAndParseImport(mdOut);
+assert.equal(mdDetected.format, 'markdown');
+assert.equal(mdDetected.result.ok, true);
+if (mdDetected.result.ok) {
+  assert.equal(mdDetected.result.data.loose.length, 1);
+  assert.equal(mdDetected.result.data.favorites[0], 'https://github.com/');
+  assert.equal(mdDetected.result.data.folders[0]?.title, '开发');
+  assert.equal(mdDetected.result.data.folders[0]?.children[0]?.title, '组件');
+  assert.equal(mdDetected.result.stats.itemCount, 3);
+}
+
+// Browser Netscape HTML roundtrip
+const htmlOut = exportAsHtml(sampleExport);
+const htmlDetected = detectAndParseImport(htmlOut);
+assert.equal(htmlDetected.format, 'html');
+assert.equal(htmlDetected.result.ok, true);
+if (htmlDetected.result.ok) {
+  assert.equal(htmlDetected.result.data.loose[0]?.url, 'https://github.com/');
+  assert.equal(htmlDetected.result.data.folders[0]?.title, '开发');
+  assert.equal(htmlDetected.result.data.folders[0]?.children[0]?.items[0]?.url, 'https://base-ui.com/');
+}
+
+// Browser HTML with outer Bookmarks bar wrapper unwraps cleanly
+const wrappedHtml = `<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p><DT><H3>收藏夹栏</H3><DL><p><DT><H3>工具</H3><DL><p><DT><A HREF="https://a.example.com/">Tool A</A></DL><p></DL><p></DL><p>`;
+const wrappedParsed = parseBrowserHtml(wrappedHtml);
+assert.equal(wrappedParsed.ok, true);
+if (wrappedParsed.ok) {
+  assert.equal(wrappedParsed.data.folders[0]?.title, '工具');
+}
+
+// Free text URL extraction (offline fallback)
+const freeText = '常用查企业税号：https://www.tianyancha.com/\nDeepSeek 对话 https://chat.deepseek.com/';
+const freeDetected = detectAndParseImport(freeText);
+assert.equal(freeDetected.format, 'freetext');
+assert.equal(freeDetected.result.ok, true);
+if (freeDetected.result.ok) {
+  assert.equal(freeDetected.result.stats.itemCount, 2);
+  assert.equal(freeDetected.result.data.loose[0]?.title, '常用查企业税号');
+}
+
+// AI parsed path items -> nested folder tree
+const aiTree = buildParsedImportFromPathItems([
+  { title: '天眼查', url: 'https://www.tianyancha.com/', folderPath: '办公 / 查询' },
+  { title: 'DeepSeek', url: 'https://chat.deepseek.com/', folderPath: 'AI' },
+  { title: '示例', url: 'https://example.com/', folderPath: '未分组' },
+]);
+assert.equal(aiTree.ok, true);
+if (aiTree.ok) {
+  assert.equal(aiTree.data.folders.length, 2);
+  assert.equal(aiTree.data.folders[0]?.children[0]?.title, '查询');
+  assert.equal(aiTree.data.loose.length, 1);
+}
+
+// Markdown parser handles headings without loose bucket
+const mdOnlyFolder = parseMarkdownBookmarks('## 工具\n- [A](https://a.com)');
+assert.equal(mdOnlyFolder.ok, true);
+console.log('PASS multi-format transfer (Markdown, Browser HTML, FreeText, AI path tree)');
+
+// 9. Local snapshot stats & rolling cap tests
+const snapStats = countExportStats(sampleExport);
+assert.deepEqual(snapStats, { folderCount: 2, itemCount: 3, favCount: 1 });
+
+let snapList: BookmarkSnapshot[] = [];
+for (let i = 1; i <= 12; i++) {
+  snapList = appendSnapshotList(
+    snapList,
+    { id: `s${i}`, createdAt: i * 1000, reason: `r${i}`, stats: snapStats, data: sampleExport },
+    10,
+  );
+}
+assert.equal(snapList.length, 10);
+assert.equal(snapList[0].id, 's12');
+assert.equal(snapList[9].id, 's3');
+console.log('PASS snapshots stats & rolling retention limit');
+
+// 10. Unified external-source smart organize (auto dedup + folder matching + nested create) tests
+const extRootNode: Node = {
+  id: '1',
+  title: '收藏夹栏',
+  children: [
+    {
+      id: 'fDev',
+      parentId: '1',
+      title: '开发',
+      children: [{ id: 'bGh', parentId: 'fDev', title: 'GitHub', url: 'https://github.com/' }],
+    },
+  ],
+};
+const extMock = createRootCopyMock(extRootNode);
+(globalThis as unknown as { chrome: unknown }).chrome = extMock.api;
+
+const extBuilt = buildRootTree(extRootNode);
+const extFlatFolders = collectFlatFolders(extBuilt.tops);
+const extExistingMap = buildExistingUrlPathMap(extBuilt.tops, extBuilt.loose);
+const extCandidates = buildExternalCandidates(
+  {
+    loose: [],
+    folders: [
+      {
+        title: '开发',
+        items: [
+          { title: 'GitHub', url: 'https://github.com/' }, // duplicate of existing!
+          { title: 'Vite', url: 'https://vite.dev/' }, // new into existing '开发'
+        ],
+        children: [],
+      },
+      {
+        title: '办公',
+        items: [],
+        children: [
+          { title: '查询', items: [{ title: '天眼查', url: 'https://www.tianyancha.com/' }], children: [] },
+        ],
+      },
+    ],
+    favorites: [],
+    hasFavorites: false,
+  },
+  '1',
+  extFlatFolders,
+  extExistingMap,
+);
+
+assert.equal(extCandidates.length, 3);
+assert.equal(extCandidates[0].isDuplicate, true);
+assert.equal(extCandidates[0].selected, false);
+assert.equal(extCandidates[0].duplicateInPath, '开发');
+assert.equal(extCandidates[1].isDuplicate, false);
+assert.equal(extCandidates[1].draftFolderTarget, 'fDev');
+assert.equal(extCandidates[2].draftFolderTarget, `${NEW_FOLDER_PREFIX}办公 / 查询`);
+
+const importedCount = await applyExternalImports(
+  '1',
+  extCandidates
+    .filter((c) => c.selected)
+    .map((c) => ({ title: c.draftTitle, url: c.url, folderTarget: c.draftFolderTarget })),
+  extFlatFolders,
+);
+assert.equal(importedCount, 2);
+const extRootAfter = extMock.getRoot();
+const devAfter = extRootAfter.children!.find((c) => c.id === 'fDev')!;
+assert.equal(devAfter.children!.some((c) => c.url === 'https://vite.dev/'), true);
+const officeAfter = extRootAfter.children!.find((c) => c.title === '办公')!;
+assert.equal(officeAfter.children![0]?.title, '查询');
+assert.equal(officeAfter.children![0]?.children![0]?.url, 'https://www.tianyancha.com/');
+console.log('PASS unified external organize (auto dedup, existing folder match & nested folder creation)');
+
 console.log('ALL TESTS PASSED');

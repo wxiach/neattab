@@ -1,7 +1,7 @@
 import type { AuditFolderSummary, BatchRenameInput, FolderAuditSuggestion } from './ai.ts';
-import { isInsideFolder } from './bookmarks.ts';
-import { collectGroupedUrls, syncEditedBookmarkCopies } from './favSync.ts';
-import { exportRoot } from './transfer.ts';
+import { hostOf, isInsideFolder } from './bookmarks.ts';
+import { syncEditedBookmarkCopies } from './favSync.ts';
+import type { ParsedImportData, ParsedImportFolder } from './transfer.ts';
 import type { BookmarkItem, FolderNode } from './types.ts';
 
 export interface ScopeOption {
@@ -76,12 +76,13 @@ export function collectAuditFolders(tops: FolderNode[]): AuditFolderSummary[] {
 
 /**
  * 构建批量整理的可选范围列表：
- * - 根目录中的收藏副本绝不纳入「全部书签」或「我的收藏」，防止被 AI 移出根目录导致丢失收藏。
+ * - 根目录中的所有书签均属于「我的收藏」，不纳入智能整理（防止 AI 将收藏项移出根目录导致丢失收藏）。
+ * - 分组内的书签被重命名时，会通过 syncEditedBookmarkCopies 自动同步更新根目录对应收藏副本的标题。
  */
 export function collectScopeItems(
   tops: FolderNode[],
-  loose: BookmarkItem[],
-  rootId: string,
+  _loose: BookmarkItem[],
+  _rootId: string,
   currentFolderId: string,
 ): ScopeOption[] {
   const options: ScopeOption[] = [];
@@ -99,24 +100,6 @@ export function collectScopeItems(
   const groupedItems: BatchRenameInput[] = [];
   for (const top of tops) {
     walk(top, '', groupedItems);
-  }
-
-  const groupedUrlSet = collectGroupedUrls(tops);
-  const looseUrlSet = new Set(loose.map((it) => it.url));
-
-  // 仅保留不在任何子分组中的纯未分组书签，跳过根目录收藏副本
-  const pureLooseItems: BatchRenameInput[] = loose
-    .filter((it) => !groupedUrlSet.has(it.url))
-    .map((it) => ({ id: it.id, title: it.title, url: it.url, folderId: rootId, folderPath: '未分组' }));
-
-  const allItems: BatchRenameInput[] = [...pureLooseItems, ...groupedItems];
-
-  const favItems: BatchRenameInput[] = [
-    ...pureLooseItems,
-    ...groupedItems.filter((it) => looseUrlSet.has(it.url)),
-  ];
-  if (favItems.length > 0) {
-    options.push({ id: '__favorites__', label: `我的收藏（${favItems.length} 条）`, items: favItems });
   }
 
   for (const top of tops) {
@@ -139,7 +122,7 @@ export function collectScopeItems(
     }
   }
 
-  options.push({ id: '__all__', label: `全部书签（${allItems.length} 条）`, items: allItems });
+  options.push({ id: '__all__', label: `全部书签（${groupedItems.length} 条）`, items: groupedItems });
 
   const curIdx = options.findIndex((o) => o.id === currentFolderId);
   if (curIdx > 0) {
@@ -165,15 +148,17 @@ export async function isFolderTrulyEmpty(folderId: string): Promise<boolean> {
   }
 }
 
-/** 批量应用书签重命名与可选重归类，并同步更新根目录收藏副本的标题。 */
+/** 批量应用书签重命名与归类，并同步更新根目录收藏副本的标题。 */
 export async function applyBookmarkRenames(
   rootId: string,
   changes: BookmarkRenameChange[],
   includeCategory: boolean,
+  skipIds?: Set<string>,
 ): Promise<number> {
   let ok = 0;
 
   for (const row of changes) {
+    if (skipIds?.has(row.id)) continue;
     const nextTitle = row.nextTitle.trim();
     if (!nextTitle) continue;
 
@@ -182,7 +167,12 @@ export async function applyBookmarkRenames(
       await syncEditedBookmarkCopies(rootId, row.id, row.url, { title: nextTitle });
     }
 
-    if (includeCategory && row.nextFolderId && row.nextFolderId !== row.originalFolderId) {
+    if (
+      includeCategory &&
+      row.originalFolderId !== rootId &&
+      row.nextFolderId &&
+      row.nextFolderId !== row.originalFolderId
+    ) {
       await chrome.bookmarks.move(row.id, { parentId: row.nextFolderId });
     }
 
@@ -194,24 +184,16 @@ export async function applyBookmarkRenames(
 
 /**
  * 批量执行全局目录体检建议：
- * - 执行前自动下载 JSON 备份（单元测试可传 skipBackup = true）；
  * - 按 新建/拆分 → 改名 → 安全合并 → 清理空目录 顺序执行，移除目录前二次校验为空。
+ * - 调用方在统一整理入口中会提前保存本地历史快照。
  */
 export async function applyFolderAudit(
   rootId: string,
   suggestions: FolderAuditSuggestion[],
-  favorites: string[],
-  skipBackup = false,
+  _favorites: string[],
+  _skipBackup = false,
 ): Promise<number> {
   if (suggestions.length === 0) return 0;
-
-  if (!skipBackup) {
-    try {
-      await exportRoot(rootId, favorites);
-    } catch {
-      /* 下载提示被拦截时不阻断已确认的操作 */
-    }
-  }
 
   let ok = 0;
 
@@ -276,6 +258,179 @@ export async function applyFolderAudit(
         /* 忽略失效节点 */
       }
     }
+  }
+
+  return ok;
+}
+
+export const NEW_FOLDER_PREFIX = '__new__:';
+
+export interface ExternalBookmarkCandidate {
+  uid: string;
+  originalTitle: string;
+  url: string;
+  host: string;
+  sourceFolderPath: string;
+  draftTitle: string;
+  /** 目标目录：现有 folderId、`__new__:路径` 或 rootId（未分组） */
+  draftFolderTarget: string;
+  isDuplicate: boolean;
+  duplicateInPath: string;
+  selected: boolean;
+}
+
+/** 收集当前收藏夹中所有已有 URL -> 所在路径映射，供外部导入自动去重识别。 */
+export function buildExistingUrlPathMap(
+  tops: FolderNode[],
+  loose: BookmarkItem[],
+): Map<string, string> {
+  const map = new Map<string, string>();
+
+  const walk = (folder: FolderNode, prefix: string) => {
+    const path = prefix ? `${prefix} / ${folder.title}` : folder.title;
+    for (const it of folder.items) {
+      if (!map.has(it.url)) map.set(it.url, path);
+    }
+    for (const child of folder.children) walk(child, path);
+  };
+  for (const top of tops) walk(top, '');
+
+  for (const it of loose) {
+    if (!map.has(it.url)) map.set(it.url, '我的收藏');
+  }
+  return map;
+}
+
+/** 将外部解析得到的 ParsedImportData 展平并与现有目录、已有 URL 自动对齐。 */
+export function buildExternalCandidates(
+  parsed: ParsedImportData,
+  rootId: string,
+  flatFolders: FlatFolderOption[],
+  existingUrls: Map<string, string>,
+): ExternalBookmarkCandidate[] {
+  const byFullPath = new Map<string, string>();
+  const byLeafName = new Map<string, string>();
+
+  for (const f of flatFolders) {
+    byFullPath.set(f.pathLabel.toLowerCase(), f.id);
+    const leaf = f.pathLabel.split(' / ').pop()?.trim().toLowerCase();
+    if (leaf && !byLeafName.has(leaf)) byLeafName.set(leaf, f.id);
+  }
+
+  const resolveTarget = (folderPath: string): string => {
+    const cleaned = folderPath
+      .split(/\s*\/\s*/)
+      .map((s) => s.trim())
+      .filter((s) => s && s !== '未分组' && s !== '根目录')
+      .join(' / ');
+    if (!cleaned) return rootId;
+
+    const exact = byFullPath.get(cleaned.toLowerCase());
+    if (exact) return exact;
+
+    const leaf = cleaned.split(' / ').pop()?.toLowerCase() || '';
+    const leafHit = leaf ? byLeafName.get(leaf) : undefined;
+    if (leafHit && !cleaned.includes(' / ')) return leafHit;
+
+    return `${NEW_FOLDER_PREFIX}${cleaned}`;
+  };
+
+  const out: ExternalBookmarkCandidate[] = [];
+  const seenUrl = new Set<string>();
+  let seq = 0;
+
+  const pushItem = (title: string, url: string, sourceFolderPath: string) => {
+    if (seenUrl.has(url)) return;
+    seenUrl.add(url);
+
+    const dupPath = existingUrls.get(url) || '';
+    const isDuplicate = Boolean(dupPath);
+    out.push({
+      uid: `ext-${++seq}`,
+      originalTitle: title,
+      url,
+      host: hostOf(url),
+      sourceFolderPath,
+      draftTitle: title,
+      draftFolderTarget: resolveTarget(sourceFolderPath),
+      isDuplicate,
+      duplicateInPath: dupPath,
+      // 与现有收藏夹重复的链接默认不勾选，避免重复导入
+      selected: !isDuplicate,
+    });
+  };
+
+  for (const it of parsed.loose) {
+    pushItem(it.title, it.url, '');
+  }
+
+  const walk = (list: ParsedImportFolder[], prefix: string) => {
+    for (const f of list) {
+      const path = prefix ? `${prefix} / ${f.title}` : f.title;
+      for (const it of f.items) pushItem(it.title, it.url, path);
+      if (f.children.length > 0) walk(f.children, path);
+    }
+  };
+  walk(parsed.folders, '');
+
+  return out;
+}
+
+/**
+ * 将用户确认后的外部书签写入对应目录：
+ * - 现有目录 ID 直接写入；
+ * - `__new__:A / B` 按层级按需创建（若同名目录已存在则自动复用）。
+ */
+export async function applyExternalImports(
+  rootId: string,
+  items: Array<{ title: string; url: string; folderTarget: string }>,
+  existingFolders: FlatFolderOption[],
+): Promise<number> {
+  if (items.length === 0) return 0;
+
+  const pathToId = new Map<string, string>();
+  for (const f of existingFolders) {
+    pathToId.set(f.pathLabel.toLowerCase(), f.id);
+  }
+
+  const ensureFolderPath = async (rawPath: string): Promise<string> => {
+    const segments = rawPath
+      .split(/\s*\/\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length === 0) return rootId;
+
+    let parentId = rootId;
+    let accPath = '';
+
+    for (const seg of segments) {
+      accPath = accPath ? `${accPath} / ${seg}` : seg;
+      const key = accPath.toLowerCase();
+      const hit = pathToId.get(key);
+      if (hit) {
+        parentId = hit;
+      } else {
+        const created = await chrome.bookmarks.create({ parentId, title: seg });
+        pathToId.set(key, created.id);
+        parentId = created.id;
+      }
+    }
+    return parentId;
+  };
+
+  let ok = 0;
+  for (const item of items) {
+    const title = item.title.trim() || hostOf(item.url) || item.url;
+    let parentId = rootId;
+    if (item.folderTarget.startsWith(NEW_FOLDER_PREFIX)) {
+      const newPath = item.folderTarget.slice(NEW_FOLDER_PREFIX.length);
+      parentId = await ensureFolderPath(newPath);
+    } else if (item.folderTarget) {
+      parentId = item.folderTarget;
+    }
+
+    await chrome.bookmarks.create({ parentId, title, url: item.url });
+    ok += 1;
   }
 
   return ok;

@@ -9,12 +9,14 @@ export function Segmented<T extends string>({
   value,
   options,
   onChange,
+  size = 'default',
   'aria-label': ariaLabel,
   className,
 }: {
   value: T;
   options: ReadonlyArray<SegmentedOption<T>>;
   onChange: (value: T) => void;
+  size?: 'default' | 'sm';
   'aria-label'?: string;
   className?: string;
 }) {
@@ -23,7 +25,7 @@ export function Segmented<T extends string>({
       role="group"
       aria-label={ariaLabel}
       className={cn(
-        'inline-flex gap-0.5 p-[3px] border border-line2 bg-background',
+        'inline-flex gap-0.5 p-[2px] border border-line2 bg-background',
         className,
       )}
     >
@@ -36,7 +38,8 @@ export function Segmented<T extends string>({
             aria-pressed={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              'h-7 px-3.5 text-[12.5px] font-sans cursor-pointer transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-accent-line focus-visible:outline-offset-1',
+              'font-sans cursor-pointer transition-[background-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-accent-line focus-visible:outline-offset-1',
+              size === 'sm' ? 'h-6 px-2.5 text-xs' : 'h-[26px] px-3 text-xs',
               active
                 ? 'bg-surface text-ink font-semibold shadow-[var(--shadow-sm)]'
                 : 'bg-transparent text-ink2 font-normal hover:text-ink',
