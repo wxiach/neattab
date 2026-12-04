@@ -1,17 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import {
-  Camera,
-  ChevronDown,
-  Copy,
-  Download,
-  History,
-  Loader2,
-  RotateCcw,
-  Trash2,
-} from 'lucide-react';
+import { Camera, History, Loader2, RotateCcw, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from '@/components/ui/menu';
 import {
   deleteSnapshot,
   listSnapshots,
@@ -19,11 +9,6 @@ import {
   saveSnapshot,
   type BookmarkSnapshot,
 } from '@/lib/snapshots';
-import {
-  downloadExportData,
-  exportAsMarkdown,
-  readRootExportData,
-} from '@/lib/transfer';
 
 function formatSnapshotTime(ts: number): string {
   const d = new Date(ts);
@@ -42,20 +27,18 @@ function formatSnapshotTime(ts: number): string {
 }
 
 export function SnapshotsTab({
-  open,
+  active,
   rootId,
-  favorites,
   busy,
   onBusyChange,
   onRestored,
   onFlash,
 }: {
-  open: boolean;
+  active: boolean;
   rootId: string;
-  favorites: string[];
   busy: boolean;
   onBusyChange: (busy: boolean) => void;
-  onRestored: (favorites: string[]) => void;
+  onRestored: () => void;
   onFlash: (msg: string) => void;
 }) {
   const [snapshots, setSnapshots] = useState<BookmarkSnapshot[]>([]);
@@ -75,12 +58,12 @@ export function SnapshotsTab({
   }, []);
 
   useEffect(() => {
-    if (open) {
+    if (active) {
       setConfirmId('');
       setErrorMsg('');
       reload();
     }
-  }, [open, reload]);
+  }, [active, reload]);
 
   useEffect(() => {
     onBusyChange(Boolean(workingId));
@@ -90,7 +73,7 @@ export function SnapshotsTab({
     setErrorMsg('');
     setWorkingId('__save__');
     try {
-      const created = await saveSnapshot(rootId, favorites, '手动存档');
+      const created = await saveSnapshot(rootId, '手动存档');
       if (created) {
         await reload();
         onFlash('已保存当前快照');
@@ -102,36 +85,14 @@ export function SnapshotsTab({
     }
   };
 
-  const handleCopyMarkdown = async (snap?: BookmarkSnapshot) => {
-    setErrorMsg('');
-    try {
-      const data = snap ? snap.data : await readRootExportData(rootId, favorites);
-      await navigator.clipboard.writeText(exportAsMarkdown(data));
-      onFlash('已复制 Markdown 到剪贴板');
-    } catch {
-      setErrorMsg('复制失败，请检查剪贴板权限');
-    }
-  };
-
-  const handleDownload = async (format: 'json' | 'md' | 'html', snap?: BookmarkSnapshot) => {
-    setErrorMsg('');
-    try {
-      const data = snap ? snap.data : await readRootExportData(rootId, favorites);
-      downloadExportData(data, format);
-      onFlash(`已导出 ${format.toUpperCase()} 文件`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '导出失败');
-    }
-  };
-
   const handleRestore = async (snap: BookmarkSnapshot) => {
     setErrorMsg('');
     setWorkingId(snap.id);
     setConfirmId('');
     try {
-      const res = await restoreSnapshot(rootId, snap, favorites);
+      await restoreSnapshot(rootId, snap);
       await reload();
-      onRestored(res.favorites);
+      onRestored();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '恢复快照失败');
     } finally {
@@ -147,44 +108,21 @@ export function SnapshotsTab({
 
   return (
     <>
-      <div className="flex-none flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5 bg-background border-b border-line">
-        <span className="text-xs text-ink3">整理或覆盖导入前自动留档，本地保留最近 10 份。</span>
+      <div className="flex-none flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5 bg-surface border-b border-line">
+        <span className="text-xs text-ink3">智能整理或恢复前自动留档，本地保留最近 10 份</span>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <Button variant="outline" size="sm" disabled={busy} onClick={handleSaveNow}>
-            {workingId === '__save__' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Camera className="w-3.5 h-3.5" />
-            )}
-            保存当前快照
-          </Button>
-
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => handleCopyMarkdown()}>
-            <Copy className="w-3.5 h-3.5" />
-            复制 Markdown
-          </Button>
-
-          <Menu>
-            <MenuTrigger
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 h-[30px] px-2.5 border border-line2 bg-surface text-xs font-medium text-ink2 hover:bg-background hover:border-line3 hover:text-ink shadow-[var(--shadow-sm)] cursor-pointer transition-colors disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>导出文件</span>
-              <ChevronDown className="w-3 h-3 text-ink3" />
-            </MenuTrigger>
-            <MenuPopup align="end">
-              <MenuItem onClick={() => handleDownload('md')}>Markdown (.md)</MenuItem>
-              <MenuItem onClick={() => handleDownload('json')}>JSON (.json)</MenuItem>
-              <MenuItem onClick={() => handleDownload('html')}>浏览器 HTML (.html)</MenuItem>
-            </MenuPopup>
-          </Menu>
-        </div>
+        <Button variant="outline" disabled={busy} onClick={handleSaveNow}>
+          {workingId === '__save__' ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Camera className="w-3.5 h-3.5" />
+          )}
+          保存当前快照
+        </Button>
       </div>
 
       {errorMsg && (
-        <div className="px-5 py-2 border-b border-line bg-background">
+        <div className="px-6 py-2 border-b border-line bg-surface">
           <Badge variant="danger">{errorMsg}</Badge>
         </div>
       )}
@@ -198,8 +136,8 @@ export function SnapshotsTab({
         ) : snapshots.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
             <History className="w-6 h-6 text-ink3 mb-1" />
-            <p className="m-0 text-[13.5px] font-medium text-ink">暂无历史快照</p>
-            <p className="m-0 text-xs text-ink3">整理或覆盖导入前会自动留档，也可点击上方手动保存。</p>
+            <p className="m-0 text-[13.5px] font-medium text-ink">暂无备份快照</p>
+            <p className="m-0 text-xs text-ink3">执行智能整理前会自动留档，也可点击右上角手动保存。</p>
           </div>
         ) : (
           <div className="divide-y divide-line">
@@ -210,7 +148,7 @@ export function SnapshotsTab({
               return (
                 <div
                   key={snap.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 hover:bg-background/60"
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 hover:bg-hover/50"
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2">
@@ -221,7 +159,6 @@ export function SnapshotsTab({
                     </div>
                     <div className="text-xs text-ink2 tabular-nums">
                       {snap.stats.folderCount} 个分组 · {snap.stats.itemCount} 条书签
-                      {snap.stats.favCount > 0 ? ` · ${snap.stats.favCount} 条星标` : ''}
                     </div>
                   </div>
 
@@ -260,24 +197,6 @@ export function SnapshotsTab({
                           )}
                           恢复
                         </Button>
-                        <button
-                          type="button"
-                          title="复制为 Markdown"
-                          disabled={busy}
-                          onClick={() => handleCopyMarkdown(snap)}
-                          className="inline-flex items-center justify-center w-7 h-7 text-ink3 hover:bg-hover hover:text-ink cursor-pointer"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          title="下载 JSON 文件"
-                          disabled={busy}
-                          onClick={() => handleDownload('json', snap)}
-                          className="inline-flex items-center justify-center w-7 h-7 text-ink3 hover:bg-hover hover:text-ink cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                        </button>
                         <button
                           type="button"
                           title="删除该快照"

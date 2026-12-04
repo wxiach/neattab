@@ -1,11 +1,4 @@
 export type ThemeMode = 'auto' | 'light' | 'dark';
-export type OpenMode = 'tab' | 'same';
-
-export interface PersistedView {
-  folderId?: string;
-  topId?: string;
-  subId?: string;
-}
 
 export interface AiConfig {
   enabled: boolean;
@@ -15,12 +8,7 @@ export interface AiConfig {
 
 export interface Prefs {
   rootId: string;
-  openMode: OpenMode;
   theme: ThemeMode;
-  font: string;
-  view: PersistedView | null;
-  expanded: string[] | null;
-  favorites: string[];
   lastFolderId: string;
   ai: AiConfig;
 }
@@ -32,7 +20,6 @@ export interface BookmarkItem {
   host: string;
   group: string;
   dateAdded: number;
-  subText?: string;
 }
 
 export interface FolderNode {
@@ -78,22 +65,21 @@ export interface PageKind {
   label: string;
 }
 
-export interface ExportBookmark {
+export interface SnapshotBookmark {
   title: string;
   url: string;
 }
 
-export interface ExportFolder {
+export interface SnapshotFolder {
   title: string;
-  items: ExportBookmark[];
-  children?: ExportFolder[];
+  items: SnapshotBookmark[];
+  children?: SnapshotFolder[];
 }
 
-export interface ExportData {
+export interface SnapshotData {
   version: number;
   root: string;
   exportedAt: string;
-  favorites: string[];
-  loose: ExportBookmark[];
-  folders: ExportFolder[];
+  loose: SnapshotBookmark[];
+  folders: SnapshotFolder[];
 }

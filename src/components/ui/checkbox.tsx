@@ -19,7 +19,7 @@ export function Checkbox({ checked, onCheckedChange, disabled, id, className, ..
       onCheckedChange={onCheckedChange}
       disabled={disabled}
       className={cn(
-        'inline-flex h-4 w-4 shrink-0 items-center justify-center border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-accent-line focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-not-allowed',
+        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-none border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-accent-line focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-not-allowed',
         checked
           ? 'border-accent bg-accent text-white'
           : 'border-line2 bg-surface hover:border-line3',

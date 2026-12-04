@@ -1,92 +1,123 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, Star } from 'lucide-react';
+import { Loader2, Sparkles } from 'lucide-react';
+import { cn } from '@/lib/cn';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Input } from '@/components/ui/input';
-import { NativeSelect } from '@/components/ui/select';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Favicon } from '@/components/Favicon';
+import { ManagePanel, type ManageTab } from '@/components/ManagePanel';
 import {
-  FolderQuickPicks,
-  PopupHeader,
+  FolderCandidateChips,
   PopupNoticeView,
+  PopupTopBar,
   type NoticeState,
-  type PendingFolder,
 } from '@/components/popup/PopupParts';
 import { isAiReady, suggestBookmarkWithDeepSeek } from '@/lib/ai';
 import { extractActiveTabContext, type PageContext } from '@/lib/pageContext';
-import { buildRootTree, findNode } from '@/lib/bookmarks';
-import {
-  addFavoriteCopyToRoot,
-  removeFavoriteCopyFromRoot,
-  syncEditedBookmarkCopies,
-} from '@/lib/favSync';
+import { findNode, isLink } from '@/lib/bookmarks';
 import {
   buildFolders,
   detectPageKind,
   findReadingFolder,
+  normalizeUrlForDedup,
   parseUrl,
 } from '@/lib/urlRules';
-import { applyFont, applyTheme, DEFAULTS, loadPrefs, savePrefs } from '@/lib/storage';
+import { applyTheme, DEFAULTS, loadPrefs, savePrefs } from '@/lib/storage';
 import type { FlatFolder, PageKind, Prefs, UrlInfo } from '@/lib/types';
 
-const NEW_PREFIX = '__new__:';
-const READING_DEFAULT_NAME = '阅读清单';
+function findExistingBookmarkByNormUrl(
+  root: chrome.bookmarks.BookmarkTreeNode,
+  targetUrl: string,
+): chrome.bookmarks.BookmarkTreeNode | null {
+  const targetNorm = normalizeUrlForDedup(targetUrl);
+  if (!targetNorm) return null;
 
-function computeDefaultSelection(
+  let rootMatch: chrome.bookmarks.BookmarkTreeNode | null = null;
+  let folderMatch: chrome.bookmarks.BookmarkTreeNode | null = null;
+
+  const walk = (node: chrome.bookmarks.BookmarkTreeNode, isRootLevel: boolean) => {
+    for (const c of node.children || []) {
+      if (isLink(c)) {
+        if (normalizeUrlForDedup(c.url) === targetNorm) {
+          if (isRootLevel) {
+            if (!rootMatch) rootMatch = c;
+          } else if (!folderMatch) {
+            folderMatch = c;
+          }
+        }
+      } else if (!c.url) {
+        walk(c, false);
+      }
+    }
+  };
+  walk(root, true);
+
+  return folderMatch || rootMatch;
+}
+
+function pickDefaultFolderId(
   folderList: FlatFolder[],
   kind: PageKind,
   rootId: string,
   lastFolderId: string,
-) {
-  const lastFolder = folderList.find((f) => f.id === lastFolderId) || null;
+): string {
+  const readingFolder = findReadingFolder(folderList);
+  if (kind.kind === 'content' && readingFolder) return readingFolder.id;
+
+  const lastFolder = folderList.find((f) => f.id === lastFolderId);
+  if (lastFolder) return lastFolder.id;
+
   const firstFolder =
     folderList.find((f) => !f.isRoot && !f.hasChildren) ||
     folderList.find((f) => !f.isRoot) ||
-    folderList[0] ||
-    null;
-  const fallbackFolder = lastFolder || firstFolder;
-  const readingFolder = findReadingFolder(folderList);
+    folderList[0];
 
-  if (kind.kind === 'content') {
-    if (readingFolder) {
-      const quick = fallbackFolder ? [readingFolder, fallbackFolder] : [readingFolder];
-      return {
-        chosenVal: readingFolder.id,
-        reason: `识别为具体内容，优先归入「${readingFolder.pathLabel}」`,
-        hint: '内容页 · 优先阅读清单',
-        badge: '阅读清单',
-        quick,
-        wantReading: false,
-        pending: [] as PendingFolder[],
-      };
-    }
+  return firstFolder ? firstFolder.id : rootId;
+}
 
-    const pendingVal = `${NEW_PREFIX}${READING_DEFAULT_NAME}`;
-    return {
-      chosenVal: pendingVal,
-      reason: '识别为帖子/文章，建议与站点入口分开存放',
-      hint: '建议新建阅读清单',
-      badge: '内容页',
-      quick: fallbackFolder ? [fallbackFolder] : [],
-      wantReading: true,
-      pending: [{ value: pendingVal, title: READING_DEFAULT_NAME }],
-    };
+function buildCandidateFolders(
+  folderList: FlatFolder[],
+  preferredIds: Array<string | undefined>,
+  maxCount = 3,
+): FlatFolder[] {
+  const byId = new Map(folderList.map((f) => [f.id, f]));
+  const result: FlatFolder[] = [];
+  const seen = new Set<string>();
+
+  const pushIfValid = (folder: FlatFolder | undefined) => {
+    if (!folder || seen.has(folder.id)) return;
+    seen.add(folder.id);
+    result.push(folder);
+  };
+
+  for (const id of preferredIds) {
+    if (!id) continue;
+    pushIfValid(byId.get(id));
+    if (result.length >= maxCount) return result;
   }
 
-  return {
-    chosenVal: fallbackFolder ? fallbackFolder.id : rootId,
-    reason: lastFolder ? `默认归入上次使用的「${lastFolder.pathLabel}」` : '请选择保存分组',
-    hint: '',
-    badge: '',
-    quick: [] as FlatFolder[],
-    wantReading: false,
-    pending: [] as PendingFolder[],
-  };
+  for (const f of folderList) {
+    if (f.isRoot) continue;
+    if (!f.hasChildren) {
+      pushIfValid(f);
+      if (result.length >= maxCount) return result;
+    }
+  }
+
+  for (const f of folderList) {
+    if (f.isRoot) continue;
+    pushIfValid(f);
+    if (result.length >= maxCount) return result;
+  }
+
+  return result;
 }
 
 export function PopupApp() {
   const [prefs, setPrefs] = useState<Prefs>(DEFAULTS);
+  const [view, setView] = useState<'bookmark' | 'manage'>('bookmark');
+  const [manageTab, setManageTab] = useState<ManageTab>('settings');
+
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [ready, setReady] = useState(false);
 
@@ -96,27 +127,15 @@ export function PopupApp() {
   const [existing, setExisting] = useState<chrome.bookmarks.BookmarkTreeNode | null>(null);
   const [rootNode, setRootNode] = useState<chrome.bookmarks.BookmarkTreeNode | null>(null);
   const [folders, setFolders] = useState<FlatFolder[]>([]);
-  const [pendingFolders, setPendingFolders] = useState<PendingFolder[]>([]);
 
   const [rawTitle, setRawTitle] = useState('');
   const [aiSuggestedTitle, setAiSuggestedTitle] = useState('');
   const [title, setTitle] = useState('');
   const [selectedFolder, setSelectedFolder] = useState('');
-  const [quickPicks, setQuickPicks] = useState<FlatFolder[]>([]);
-  const [offerReading, setOfferReading] = useState(false);
-  const [aiNewFolder, setAiNewFolder] = useState<PendingFolder | null>(null);
+  const [candidateFolders, setCandidateFolders] = useState<FlatFolder[]>([]);
 
-  const [badgeText, setBadgeText] = useState('');
-  const [badgeVariant, setBadgeVariant] = useState<'info' | 'warning' | 'success' | 'danger' | 'default'>('info');
-  const [reasonLine, setReasonLine] = useState('');
-  const [matchHint, setMatchHint] = useState('');
-
-  const [favChecked, setFavChecked] = useState(false);
   const [trimHashLabel, setTrimHashLabel] = useState('');
   const [cleanHashChecked, setCleanHashChecked] = useState(true);
-
-  const [newFolderOpen, setNewFolderOpen] = useState(false);
-  const [newFolderName, setNewFolderName] = useState('');
 
   const [aiStatus, setAiStatus] = useState<'idle' | 'loading' | 'done' | 'error'>('idle');
   const [aiError, setAiError] = useState('');
@@ -126,8 +145,18 @@ export function PopupApp() {
   const userTouchedFolderRef = useRef(false);
   const pageCtxRef = useRef<PageContext | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
-  const titleInputRef = useRef<HTMLInputElement>(null);
-  const newFolderInputRef = useRef<HTMLInputElement>(null);
+
+  const handlePatchPrefs = useCallback((patch: Partial<Prefs>) => {
+    if (patch.theme !== undefined) applyTheme(patch.theme);
+    setPrefs((prev) => ({ ...prev, ...patch }));
+    savePrefs(patch);
+  }, []);
+
+  const openManage = useCallback((nextTab: ManageTab = 'settings') => {
+    aiAbortRef.current?.abort();
+    setManageTab(nextTab);
+    setView('manage');
+  }, []);
 
   const runAiSuggestion = useCallback(
     async (
@@ -138,6 +167,9 @@ export function PopupApp() {
         origTitle: string;
         kind: PageKind;
         folderList: FlatFolder[];
+        fallbackFolderId: string;
+        lastFolderId: string;
+        existingBookmark: chrome.bookmarks.BookmarkTreeNode | null;
       },
       forceOverwrite: boolean,
     ) => {
@@ -174,52 +206,25 @@ export function PopupApp() {
           }
         }
 
-        const readBody = Boolean(
-          pageCtxRef.current &&
-            (pageCtxRef.current.description || pageCtxRef.current.h1 || pageCtxRef.current.excerpt),
-        );
+        const validAiFolder = res.folderId
+          ? args.folderList.find((f) => f.id === res.folderId)
+          : undefined;
+        const aiFolderId = validAiFolder ? validAiFolder.id : args.fallbackFolderId;
 
-        if (res.newFolder) {
-          const parentFolder = res.newFolder.parentId
-            ? args.folderList.find((f) => f.id === res.newFolder!.parentId)
-            : null;
-          const val = `${NEW_PREFIX}${res.newFolder.parentId || ''}:${res.newFolder.name}`;
-          const displayLabel = parentFolder
-            ? `${parentFolder.title} / ${res.newFolder.name}`
-            : res.newFolder.name;
-
-          const pendingItem: PendingFolder = {
-            value: val,
-            title: res.newFolder.name,
-            parentId: res.newFolder.parentId || undefined,
-            displayLabel,
-          };
-          setAiNewFolder(pendingItem);
-          setPendingFolders((prev) => (prev.some((p) => p.value === val) ? prev : [pendingItem, ...prev]));
-
-          if (forceOverwrite || !userTouchedFolderRef.current) {
-            setSelectedFolder(val);
-          }
-          setReasonLine(
-            readBody ? `AI 已分析内容 · 建议新建「${displayLabel}」` : `AI 建议新建「${displayLabel}」`,
-          );
-        } else if (res.folderId) {
-          setAiNewFolder(null);
-          const folder = args.folderList.find((f) => f.id === res.folderId);
-          if (forceOverwrite || !userTouchedFolderRef.current) {
-            setSelectedFolder(res.folderId);
-          }
-          if (folder) {
-            setQuickPicks((prev) => [folder, ...prev.filter((f) => f.id !== folder.id)].slice(0, 4));
-            setReasonLine(
-              readBody ? `AI 已分析页面内容 · 推荐「${folder.pathLabel}」` : `AI 推荐「${folder.pathLabel}」`,
-            );
-          }
+        if (validAiFolder && (forceOverwrite || !userTouchedFolderRef.current)) {
+          setSelectedFolder(validAiFolder.id);
         }
 
-        setMatchHint(res.reason || 'AI 智能推荐');
-        setBadgeText(`AI · ${res.latencyMs}ms`);
-        setBadgeVariant('success');
+        const readingFolder = findReadingFolder(args.folderList);
+        const candidates = buildCandidateFolders(args.folderList, [
+          aiFolderId,
+          args.existingBookmark?.parentId,
+          args.kind.kind === 'content' ? readingFolder?.id : undefined,
+          args.lastFolderId,
+          args.fallbackFolderId,
+          readingFolder?.id,
+        ]);
+        setCandidateFolders(candidates);
         setAiStatus('done');
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -232,7 +237,6 @@ export function PopupApp() {
     [],
   );
 
-  // 初始化当前标签页信息与书签树
   useEffect(() => {
     let alive = true;
 
@@ -241,7 +245,6 @@ export function PopupApp() {
       if (!alive) return;
       setPrefs(loadedPrefs);
       applyTheme(loadedPrefs.theme);
-      applyFont(loadedPrefs.font);
 
       let activeTab: chrome.tabs.Tab | null = null;
       try {
@@ -255,15 +258,9 @@ export function PopupApp() {
       if (!activeTab || !uInfo.ok) {
         setNotice({
           title: '当前页面不支持收藏',
-          subtitle: '仅支持收藏 http / https 网页。',
+          subtitle: '仅支持收藏 http / https 网页，可直接在弹窗内整理书签。',
           actions: [
-            {
-              label: '打开书签主页',
-              onClick: () => {
-                chrome.tabs.create({ url: chrome.runtime.getURL('newtab.html') });
-                window.close();
-              },
-            },
+            { label: '智能整理', onClick: () => openManage('organize') },
             { label: '关闭', outline: true, onClick: () => window.close() },
           ],
         });
@@ -283,33 +280,17 @@ export function PopupApp() {
 
       const root = findNode(treeRoot, loadedPrefs.rootId) || treeRoot?.children?.[0] || null;
       if (!root) {
-        setNotice({ title: '未找到收藏夹目录', subtitle: '请在系统设置中重新选择数据来源。' });
+        setNotice({ title: '未找到收藏夹目录', subtitle: '请检查浏览器书签栏状态。' });
         setReady(true);
         return;
       }
 
-      const built = buildRootTree(root);
-      const looseUrlSet = new Set(built.loose.map((it) => it.url));
       const kind = detectPageKind(uInfo);
       const folderList = buildFolders(root);
       const folderMap = new Map(folderList.map((f) => [f.id, f]));
+      const readingFolder = findReadingFolder(folderList);
 
-      let hitExisting: chrome.bookmarks.BookmarkTreeNode | null = null;
-      try {
-        const queries = [chrome.bookmarks.search({ url: activeTab.url! })];
-        if (uInfo.trimHash && uInfo.cleanUrl !== activeTab.url) {
-          queries.push(chrome.bookmarks.search({ url: uInfo.cleanUrl }));
-        }
-        const hits = (await Promise.all(queries)).flat();
-        // 优先匹配子分组中的原件，再退回到根目录副本
-        hitExisting =
-          hits.find((h) => h.parentId && h.parentId !== root.id && folderMap.has(h.parentId)) ||
-          hits.find((h) => h.parentId && folderMap.has(h.parentId)) ||
-          hits[0] ||
-          null;
-      } catch {
-        hitExisting = null;
-      }
+      const hitExisting = findExistingBookmarkByNormUrl(root, uInfo.cleanUrl || activeTab.url!);
       if (!alive) return;
 
       setTab(activeTab);
@@ -327,91 +308,82 @@ export function PopupApp() {
         setTrimHashLabel('');
       }
 
+      const pageOrigTitle = (activeTab.title || '').trim() || uInfo.host;
+
       if (hitExisting) {
-        const origT = (hitExisting.title || activeTab.title || uInfo.host).trim();
+        const savedTitle = (hitExisting.title || pageOrigTitle).trim();
         const curF = hitExisting.parentId ? folderMap.get(hitExisting.parentId) : undefined;
+        const curId = curF ? curF.id : root.id;
+        const candidates = buildCandidateFolders(folderList, [
+          curId,
+          loadedPrefs.lastFolderId,
+          readingFolder?.id,
+        ]);
 
-        setRawTitle(origT);
-        setTitle(origT);
-        setBadgeText('已收藏');
-        setBadgeVariant('info');
-        setReasonLine(curF ? `当前位于「${curF.pathLabel}」` : '当前已保存在其它目录');
-        setSelectedFolder(curF ? curF.id : root.id);
-        setFavChecked(looseUrlSet.has(hitExisting.url || uInfo.cleanUrl));
-      } else {
-        const def = computeDefaultSelection(folderList, kind, root.id, loadedPrefs.lastFolderId);
-        const dedupQuick = def.quick.filter((f, idx, arr) => f && arr.findIndex((x) => x.id === f.id) === idx);
-        const origT = (activeTab.title || '').trim() || uInfo.host;
-
-        setPendingFolders(def.pending);
-        setSelectedFolder(def.chosenVal);
-        setQuickPicks(dedupQuick);
-        setOfferReading(def.wantReading);
-        setRawTitle(origT);
-        setTitle(origT);
-        setReasonLine(def.reason);
-        setMatchHint(def.hint);
-        setBadgeText(def.badge);
-        setBadgeVariant('info');
-
-        if (isAiReady(loadedPrefs.ai)) {
-          runAiSuggestion(
-            {
-              ai: loadedPrefs.ai,
-              tabId: activeTab.id,
-              url: uInfo.cleanUrl,
-              origTitle: origT,
-              kind,
-              folderList,
-            },
-            false,
-          );
-        }
+        setRawTitle(pageOrigTitle);
+        setTitle(savedTitle);
+        setSelectedFolder(curId);
+        setCandidateFolders(candidates);
+        setReady(true);
+        return;
       }
 
+      const defaultFolderId = pickDefaultFolderId(folderList, kind, root.id, loadedPrefs.lastFolderId);
+      const initialCandidates = buildCandidateFolders(folderList, [
+        defaultFolderId,
+        loadedPrefs.lastFolderId,
+        readingFolder?.id,
+      ]);
+
+      setRawTitle(pageOrigTitle);
+      setTitle(pageOrigTitle);
+      setSelectedFolder(defaultFolderId);
+      setCandidateFolders(initialCandidates);
       setReady(true);
-      requestAnimationFrame(() => {
-        titleInputRef.current?.focus();
-        titleInputRef.current?.select();
-      });
+
+      if (isAiReady(loadedPrefs.ai)) {
+        runAiSuggestion(
+          {
+            ai: loadedPrefs.ai,
+            tabId: activeTab.id,
+            url: uInfo.cleanUrl,
+            origTitle: pageOrigTitle,
+            kind,
+            folderList,
+            fallbackFolderId: defaultFolderId,
+            lastFolderId: loadedPrefs.lastFolderId,
+            existingBookmark: null,
+          },
+          false,
+        );
+      }
     })();
 
     return () => {
       alive = false;
       aiAbortRef.current?.abort();
     };
-  }, [runAiSuggestion]);
+  }, [runAiSuggestion, openManage]);
 
-  const ensurePendingFolder = (name: string) => {
-    const clean = name.trim();
-    if (!clean) return '';
-
-    const exists = folders.find((f) => f.depth === 1 && f.title === clean);
-    if (exists) {
-      setSelectedFolder(exists.id);
-      return exists.id;
-    }
-
-    const value = `${NEW_PREFIX}${clean}`;
-    setPendingFolders((prev) => (prev.some((p) => p.value === value) ? prev : [{ value, title: clean }, ...prev]));
-    setSelectedFolder(value);
-    return value;
-  };
-
-  const confirmNewFolder = () => {
-    const name = newFolderName.trim();
-    if (!name) {
-      newFolderInputRef.current?.focus();
-      return;
-    }
-
-    userTouchedFolderRef.current = true;
-    const val = ensurePendingFolder(name);
-    if (val) {
-      setReasonLine(val.startsWith(NEW_PREFIX) ? `保存时将创建分组「${name}」并存入` : `将归入「${name}」`);
-    }
-    setNewFolderName('');
-    setNewFolderOpen(false);
+  const handleTriggerAiOptimize = () => {
+    if (!tab || !urlInfo || !rootNode || !isAiReady(prefs.ai)) return;
+    userTouchedTitleRef.current = false;
+    userTouchedFolderRef.current = false;
+    const pageOrigTitle = (tab.title || '').trim() || urlInfo.host;
+    runAiSuggestion(
+      {
+        ai: prefs.ai,
+        tabId: tab.id,
+        url: urlInfo.cleanUrl,
+        origTitle: pageOrigTitle,
+        kind: pageKind,
+        folderList: folders,
+        fallbackFolderId: selectedFolder || rootNode.id,
+        lastFolderId: prefs.lastFolderId,
+        existingBookmark: existing,
+      },
+      true,
+    );
   };
 
   const handleSave = async () => {
@@ -426,20 +398,9 @@ export function PopupApp() {
 
     setSaving(true);
     try {
-      let parentId = selectedFolder;
-      let targetName = '';
-
-      if (selectedFolder.startsWith(NEW_PREFIX)) {
-        const pf = pendingFolders.find((p) => p.value === selectedFolder);
-        const newName = pf ? pf.title : selectedFolder.slice(NEW_PREFIX.length).trim();
-        const createParentId = pf?.parentId || rootNode.id;
-        const createdFolder = await chrome.bookmarks.create({ parentId: createParentId, title: newName });
-        parentId = createdFolder.id;
-        targetName = pf?.displayLabel || newName;
-      } else {
-        const target = folders.find((f) => f.id === parentId);
-        targetName = target ? target.pathLabel : '收藏夹';
-      }
+      const parentId = selectedFolder;
+      const target = folders.find((f) => f.id === parentId);
+      const targetName = target ? target.pathLabel : '收藏夹';
 
       if (existing) {
         const patch: { title?: string; url?: string } = {};
@@ -447,23 +408,12 @@ export function PopupApp() {
         if (finalUrl !== existing.url) patch.url = finalUrl;
         if (Object.keys(patch).length > 0) {
           await chrome.bookmarks.update(existing.id, patch);
-          if (existing.url) {
-            await syncEditedBookmarkCopies(rootNode.id, existing.id, existing.url, patch);
-          }
         }
         if (parentId !== existing.parentId) {
           await chrome.bookmarks.move(existing.id, { parentId });
         }
       } else {
         await chrome.bookmarks.create({ parentId, title: finalTitle, url: finalUrl });
-      }
-
-      if (parentId !== rootNode.id) {
-        if (favChecked) {
-          await addFavoriteCopyToRoot(rootNode.id, { title: finalTitle, url: finalUrl });
-        } else {
-          await removeFavoriteCopyFromRoot(rootNode.id, finalUrl);
-        }
       }
 
       await savePrefs({ lastFolderId: parentId });
@@ -494,13 +444,12 @@ export function PopupApp() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (newFolderOpen) {
-          setNewFolderOpen(false);
-          setNewFolderName('');
+        if (view === 'manage') {
+          setView('bookmark');
           return;
         }
         window.close();
-      } else if (e.key === 'Enter' && !notice && !newFolderOpen) {
+      } else if (e.key === 'Enter' && view === 'bookmark' && !notice) {
         if ((e.target as HTMLElement)?.tagName === 'BUTTON') return;
         e.preventDefault();
         handleSave();
@@ -510,222 +459,186 @@ export function PopupApp() {
     return () => document.removeEventListener('keydown', onKeyDown);
   });
 
+  if (view === 'manage') {
+    return (
+      <ManagePanel
+        prefs={prefs}
+        onPatchPrefs={handlePatchPrefs}
+        initialTab={manageTab}
+        onBack={() => setView('bookmark')}
+        className="w-[740px] h-[540px]"
+      />
+    );
+  }
+
+  const selectedFolderObj = folders.find((f) => f.id === selectedFolder);
+  const displayCandidates =
+    selectedFolderObj && !candidateFolders.some((f) => f.id === selectedFolderObj.id)
+      ? [selectedFolderObj, ...candidateFolders].slice(0, 3)
+      : candidateFolders;
   const showTitleToggle = Boolean(rawTitle && aiSuggestedTitle && rawTitle !== aiSuggestedTitle);
   const isUsingAiTitle = title.trim() === aiSuggestedTitle;
-  const aiEnabled = isAiReady(prefs.ai);
+  const isUsingRawTitle = title.trim() === rawTitle;
+  const aiReady = isAiReady(prefs.ai);
 
   return (
-    <div className="flex flex-col bg-surface text-ink">
-      <PopupHeader
-        isEditing={Boolean(existing)}
-        aiStatus={aiStatus}
-        aiError={aiError}
-        aiEnabled={aiEnabled}
-        canRetryAi={Boolean(ready && !notice && urlInfo?.ok)}
-        badgeText={badgeText}
-        badgeVariant={badgeVariant}
-        onRetryAi={() => {
-          if (!urlInfo?.ok) return;
-          userTouchedTitleRef.current = false;
-          userTouchedFolderRef.current = false;
-          runAiSuggestion(
-            {
-              ai: prefs.ai,
-              tabId: tab?.id,
-              url: urlInfo.cleanUrl,
-              origTitle: rawTitle,
-              kind: pageKind,
-              folderList: folders,
-            },
-            true,
-          );
-        }}
+    <div className="w-[352px] flex flex-col bg-surface text-ink">
+      <PopupTopBar
+        isSaved={Boolean(existing) && !notice}
+        onOpenSettings={() => openManage('settings')}
       />
 
       {notice ? (
         <PopupNoticeView notice={notice} />
       ) : !ready ? (
         <div className="px-5 py-10 flex items-center justify-center gap-2 text-xs text-ink3">
-          <Loader2 className="w-4 h-4 animate-spin" />
+          <Loader2 className="w-4 h-4 animate-spin text-accent" />
           读取中…
         </div>
       ) : (
-        <div className="px-4 pt-3.5 pb-4 flex flex-col gap-3">
-          {/* 页面预览 */}
-          <div className="flex items-center gap-2.5 px-2.5 py-2 bg-background border border-line">
-            <Favicon url={tab?.url || ''} fallbackText={urlInfo?.host || '?'} className="w-7 h-7 p-1 text-xs" />
-            <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="font-mono text-[11.5px] text-ink2 truncate">{urlInfo?.host}</span>
-                <Badge variant={pageKind.kind === 'content' ? 'warning' : 'default'}>{pageKind.label}</Badge>
+        <>
+          {/* 区块一：书签名称（站点图标嵌入输入框，与上方浅灰插件标题栏彻底区隔） */}
+          <div className="px-4 py-3.5 border-b border-line bg-surface flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="inline-flex items-center gap-1.5 min-w-0">
+                <span className="font-mono text-[12.5px] font-medium text-ink2 truncate" title={urlInfo?.cleanUrl || ''}>
+                  {urlInfo?.host}
+                </span>
+                {pageKind.kind === 'content' && (
+                  <Badge variant="warning" className="shrink-0">
+                    内容页
+                  </Badge>
+                )}
               </div>
-              <div className="text-[11px] text-ink3 truncate">
-                {aiStatus === 'error' ? `${reasonLine}（AI：${aiError}）` : reasonLine}
+
+              <div className="inline-flex items-center gap-1.5 shrink-0 text-xs">
+                {aiStatus === 'loading' ? (
+                  <span className="inline-flex items-center gap-1 font-medium text-accent">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    AI 识别中…
+                  </span>
+                ) : showTitleToggle ? (
+                  <div
+                    role="group"
+                    aria-label="切换标题来源"
+                    className="inline-flex items-center p-[2px] bg-black/[0.06] dark:bg-white/[0.09] leading-none"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        userTouchedTitleRef.current = true;
+                        setTitle(aiSuggestedTitle);
+                      }}
+                      className={cn(
+                        'inline-flex items-center gap-1 h-[22px] px-2 cursor-pointer transition-[background-color,color,box-shadow] duration-120',
+                        isUsingAiTitle
+                          ? 'bg-surface text-accent font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12),0_0.5px_1px_rgba(0,0,0,0.06)]'
+                          : 'text-ink2 hover:text-ink',
+                      )}
+                    >
+                      <Sparkles className="w-3 h-3 shrink-0" />
+                      <span>AI</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        userTouchedTitleRef.current = true;
+                        setTitle(rawTitle);
+                      }}
+                      className={cn(
+                        'inline-flex items-center h-[22px] px-2 cursor-pointer transition-[background-color,color,box-shadow] duration-120',
+                        isUsingRawTitle
+                          ? 'bg-surface text-ink font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12),0_0.5px_1px_rgba(0,0,0,0.06)]'
+                          : 'text-ink2 hover:text-ink',
+                      )}
+                    >
+                      原标题
+                    </button>
+                  </div>
+                ) : aiStatus === 'done' ? (
+                  <span className="inline-flex items-center gap-1 font-medium text-accent">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    AI 建议
+                  </span>
+                ) : aiStatus === 'error' ? (
+                  <span className="inline-flex items-center gap-1.5 text-ink3">
+                    <span title={aiError}>AI 不可用</span>
+                    {aiReady && (
+                      <button
+                        type="button"
+                        onClick={handleTriggerAiOptimize}
+                        className="p-0 border-0 bg-transparent text-accent hover:underline cursor-pointer"
+                      >
+                        重试
+                      </button>
+                    )}
+                  </span>
+                ) : existing && aiReady ? (
+                  <button
+                    type="button"
+                    onClick={handleTriggerAiOptimize}
+                    className="inline-flex items-center gap-1 h-6 px-2 text-accent font-medium hover:bg-accent-soft cursor-pointer transition-colors"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    AI 优化
+                  </button>
+                ) : null}
               </div>
             </div>
-          </div>
 
-          {/* 名称 */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-baseline justify-between gap-2">
-              <label htmlFor="title-input" className="text-xs font-semibold text-ink2">
-                名称
-              </label>
-              {showTitleToggle && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    userTouchedTitleRef.current = true;
-                    setTitle(isUsingAiTitle ? rawTitle : aiSuggestedTitle);
-                    titleInputRef.current?.focus();
-                    titleInputRef.current?.select();
-                  }}
-                  className="p-0 border-0 bg-transparent text-[11px] text-ink3 underline underline-offset-2 decoration-line3 hover:text-accent cursor-pointer"
-                >
-                  {isUsingAiTitle ? 'AI 精简 · 还原原标题' : '使用 AI 名称'}
-                </button>
-              )}
-            </div>
-            <Input
-              ref={titleInputRef}
-              id="title-input"
-              value={title}
-              onChange={(e) => {
-                userTouchedTitleRef.current = true;
-                setTitle(e.target.value);
-              }}
-              placeholder="书签名称"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </div>
-
-          {/* 分组 */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-baseline justify-between gap-2">
-              <label htmlFor="folder-select" className="text-xs font-semibold text-ink2">
-                分组
-              </label>
-              {matchHint && <span className="text-[11px] text-accent truncate">{matchHint}</span>}
-            </div>
-
-            <div className="flex items-stretch gap-1.5">
-              <NativeSelect
-                id="folder-select"
-                aria-label="目标分组"
-                value={selectedFolder}
+            <div className="flex items-center gap-2.5 h-[36px] px-2.5 border border-line2 bg-surface shadow-[inset_0_1px_1px_rgba(0,0,0,0.03)] transition-[border-color,box-shadow] duration-120 hover:border-line3 focus-within:border-accent focus-within:shadow-[0_0_0_3px_var(--blue-soft)]">
+              <Favicon
+                url={tab?.url || ''}
+                fallbackText={urlInfo?.host || '?'}
+                className="w-4 h-4 text-[10px] shrink-0"
+              />
+              <input
+                id="title-input"
+                aria-label="书签名称"
+                value={title}
                 onChange={(e) => {
-                  userTouchedFolderRef.current = true;
-                  setSelectedFolder(e.target.value);
+                  userTouchedTitleRef.current = true;
+                  setTitle(e.target.value);
                 }}
-              >
-                {pendingFolders.map((pf) => (
-                  <option key={pf.value} value={pf.value}>
-                    ＋ 新建：{pf.displayLabel || pf.title}
-                  </option>
-                ))}
-                {folders.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.isRoot ? f.pathLabel : `${'　'.repeat(Math.max(0, f.depth - 1))}${f.title}`}
-                  </option>
-                ))}
-              </NativeSelect>
-              <Button
-                variant="outline"
-                className="px-2.5 shrink-0"
-                title="新建一级分组"
-                onClick={() => {
-                  setNewFolderOpen((v) => !v);
-                  requestAnimationFrame(() => newFolderInputRef.current?.focus());
-                }}
-              >
-                + 新建
-              </Button>
+                placeholder="输入书签名称"
+                autoComplete="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 h-full border-0 bg-transparent p-0 text-[13.5px] font-medium tracking-[-0.01em] text-ink font-sans placeholder:text-ink3 focus:outline-none"
+              />
             </div>
+          </div>
 
-            {newFolderOpen && (
-              <div className="flex items-stretch gap-1.5">
-                <Input
-                  ref={newFolderInputRef}
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      confirmNewFolder();
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setNewFolderOpen(false);
-                      setNewFolderName('');
-                    }
-                  }}
-                  placeholder="输入新分组名称…"
-                  className="h-8 text-[12.5px]"
-                />
-                <Button size="xs" className="h-8" onClick={confirmNewFolder}>
-                  确定
-                </Button>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className="h-8"
-                  onClick={() => {
-                    setNewFolderOpen(false);
-                    setNewFolderName('');
-                  }}
-                >
-                  取消
-                </Button>
-              </div>
-            )}
+          {/* 区块二：推荐分组 + 其他分组直选 */}
+          <div className="px-4 py-3.5 bg-surface flex flex-col gap-2">
+            <span className="text-xs font-medium text-ink2">归入分组</span>
 
-            <FolderQuickPicks
-              aiNewFolder={aiNewFolder}
-              offerReading={offerReading}
-              readingFolderName={READING_DEFAULT_NAME}
-              readingPendingValue={`${NEW_PREFIX}${READING_DEFAULT_NAME}`}
-              quickPicks={quickPicks}
+            <FolderCandidateChips
+              candidates={displayCandidates}
+              allFolders={folders}
               selectedFolder={selectedFolder}
-              onSelectAiNewFolder={() => {
-                if (!aiNewFolder) return;
-                userTouchedFolderRef.current = true;
-                setSelectedFolder(aiNewFolder.value);
-                setReasonLine(`保存时将新建「${aiNewFolder.displayLabel || aiNewFolder.title}」并存入`);
-              }}
-              onSelectReadingNewFolder={() => {
-                userTouchedFolderRef.current = true;
-                ensurePendingFolder(READING_DEFAULT_NAME);
-                setReasonLine(`保存时将自动创建「${READING_DEFAULT_NAME}」并存入`);
-              }}
               onSelectFolder={(id) => {
                 userTouchedFolderRef.current = true;
                 setSelectedFolder(id);
               }}
             />
-          </div>
-
-          {/* 复选框 */}
-          <div className="flex flex-col gap-2 pt-0.5">
-            <label className="inline-flex items-center gap-2 text-[12.5px] text-ink2 cursor-pointer select-none">
-              <Checkbox checked={favChecked} onCheckedChange={setFavChecked} />
-              <Star className="w-3.5 h-3.5 text-amber fill-amber" />
-              <span>同时加入「我的收藏」</span>
-            </label>
 
             {trimHashLabel && (
-              <label className="inline-flex items-center gap-2 text-[12.5px] text-ink2 cursor-pointer select-none">
+              <label className="inline-flex items-center gap-2 pt-1 text-xs text-ink2 cursor-pointer select-none">
                 <Checkbox checked={cleanHashChecked} onCheckedChange={setCleanHashChecked} />
                 <span>{trimHashLabel}</span>
               </label>
             )}
           </div>
 
-          {/* 底部按钮 */}
-          <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-line">
+          {/* 底部动作栏 */}
+          <div className="px-4 py-3 border-t border-line bg-surface flex items-center justify-between gap-2">
             {existing ? (
-              <Button variant="danger-outline" disabled={saving} onClick={handleRemove}>
+              <Button
+                variant="danger-ghost"
+                className="px-2.5 -ml-2"
+                disabled={saving}
+                onClick={handleRemove}
+              >
                 移除
               </Button>
             ) : (
@@ -736,11 +649,11 @@ export function PopupApp() {
                 取消
               </Button>
               <Button disabled={saving} onClick={handleSave}>
-                {existing ? '更新' : '保存'}
+                {existing ? '更新' : '确认收藏'}
               </Button>
             </div>
           </div>
-        </div>
+        </>
       )}
     </div>
   );

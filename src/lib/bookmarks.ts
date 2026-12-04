@@ -1,4 +1,4 @@
-import { canFavicon, hasExt } from './storage.ts';
+import { canFavicon } from './storage.ts';
 import type { BookmarkItem, FolderNode } from './types.ts';
 
 export function hostOf(url: string | undefined): string {
@@ -10,7 +10,9 @@ export function hostOf(url: string | undefined): string {
   }
 }
 
-export function isLink(node: chrome.bookmarks.BookmarkTreeNode | null | undefined): node is chrome.bookmarks.BookmarkTreeNode & { url: string } {
+export function isLink(
+  node: chrome.bookmarks.BookmarkTreeNode | null | undefined,
+): node is chrome.bookmarks.BookmarkTreeNode & { url: string } {
   return Boolean(node && node.url && !/^javascript:/i.test(node.url));
 }
 
@@ -110,7 +112,7 @@ export function buildRootTree(rootNode: chrome.bookmarks.BookmarkTreeNode): Buil
     if (isLink(child)) {
       const it = itemOf(child, '');
       loose.push(it);
-      itemIndex.set(it.id, { item: it, group: '未分组' });
+      itemIndex.set(it.id, { item: it, group: '书签栏根目录' });
       continue;
     }
     if (child.url) continue;
@@ -119,82 +121,12 @@ export function buildRootTree(rootNode: chrome.bookmarks.BookmarkTreeNode): Buil
 
   return {
     resolvedRootId: rootNode.id,
-    rootName: (rootNode.title || '收藏夹').trim(),
+    rootName: (rootNode.title || '收藏夹栏').trim(),
     tops,
     loose,
     folderMap,
     itemIndex,
   };
-}
-
-export function collectFolderItems(
-  folder: FolderNode,
-  groupTitle: string,
-  filterFn: ((it: BookmarkItem) => boolean) | null,
-  out: BookmarkItem[],
-): void {
-  for (const it of folder.items) {
-    if (!filterFn || filterFn(it)) out.push({ ...it, group: groupTitle });
-  }
-  for (const c of folder.children) {
-    collectFolderItems(c, groupTitle, filterFn, out);
-  }
-}
-
-export function formatAddedTime(ts: number): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (ts >= todayStart) return `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  if (ts >= todayStart - 86400000) return `昨天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  if (d.getFullYear() === now.getFullYear()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-export function buildReadingRows(items: BookmarkItem[]): BookmarkItem[] {
-  const sorted = [...items].sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
-  const byHost = new Map<string, BookmarkItem[]>();
-  for (const it of sorted) {
-    const key = it.host || '其他站点';
-    if (!byHost.has(key)) byHost.set(key, []);
-    byHost.get(key)!.push({ ...it, group: key, subText: formatAddedTime(it.dateAdded) || key });
-  }
-  return [...byHost.values()].flat();
-}
-
-export interface RootOption {
-  id: string;
-  label: string;
-  isTop: boolean;
-}
-
-export async function getRootOptions(): Promise<{ options: RootOption[]; firstId: string }> {
-  if (!hasExt) return { options: [{ id: '1', label: '收藏夹栏', isTop: true }], firstId: '1' };
-  try {
-    const [treeRoot] = await chrome.bookmarks.getTree();
-    const options: RootOption[] = [];
-    for (const top of treeRoot.children || []) {
-      options.push({
-        id: top.id,
-        label: `${top.title || '根目录'}（${countLinks(top)}）`,
-        isTop: true,
-      });
-      for (const sub of top.children || []) {
-        if (!sub.url) {
-          options.push({
-            id: sub.id,
-            label: `　${sub.title || '未命名'}（${countLinks(sub)}）`,
-            isTop: false,
-          });
-        }
-      }
-    }
-    return { options, firstId: options[0]?.id || '1' };
-  } catch {
-    return { options: [{ id: '1', label: '收藏夹栏', isTop: true }], firstId: '1' };
-  }
 }
 
 export async function isInsideFolder(targetId: string, folderId: string): Promise<boolean> {
@@ -209,71 +141,4 @@ export async function isInsideFolder(targetId: string, folderId: string): Promis
     }
   }
   return false;
-}
-
-export async function countBookmarkDescendants(id: string): Promise<number> {
-  try {
-    const [node] = await chrome.bookmarks.getSubTree(id);
-    let n = 0;
-    const walk = (cur: chrome.bookmarks.BookmarkTreeNode) => {
-      for (const c of cur.children || []) {
-        n += 1;
-        walk(c);
-      }
-    };
-    walk(node);
-    return n;
-  } catch {
-    return 0;
-  }
-}
-
-export interface FolderSelectOption {
-  id: string;
-  label: string;
-}
-
-export async function getEditableFolderOptions(rootId: string, excludeId = ''): Promise<FolderSelectOption[]> {
-  const out: FolderSelectOption[] = [];
-  if (!hasExt) return out;
-  try {
-    const [treeRoot] = await chrome.bookmarks.getTree();
-    const root = findNode(treeRoot, rootId) || (treeRoot.children || [])[0];
-    if (!root) return out;
-    out.push({ id: root.id, label: `${(root.title || '收藏夹栏').trim()}（根目录）` });
-    const walk = (node: chrome.bookmarks.BookmarkTreeNode, depth: number) => {
-      for (const c of node.children || []) {
-        if (c.url || c.id === excludeId) continue;
-        out.push({ id: c.id, label: `${'　'.repeat(depth)}${(c.title || '未命名').trim()}` });
-        walk(c, depth + 1);
-      }
-    };
-    walk(root, 1);
-  } catch {
-    /* 忽略 */
-  }
-  return out;
-}
-
-export async function moveBookmarkBefore(id: string, targetId: string): Promise<void> {
-  const [src] = await chrome.bookmarks.get(id);
-  const [dst] = await chrome.bookmarks.get(targetId);
-  if (!src || !dst || dst.index == null) return;
-  let index = dst.index;
-  if (src.parentId === dst.parentId && src.index != null && src.index < dst.index) index += 1;
-  await chrome.bookmarks.move(id, { parentId: dst.parentId, index });
-}
-
-export async function moveBookmarkRelative(
-  id: string,
-  targetId: string,
-  position: 'before' | 'after',
-): Promise<void> {
-  if (!id || !targetId || id === targetId) return;
-  const [src] = await chrome.bookmarks.get(id);
-  const [dst] = await chrome.bookmarks.get(targetId);
-  if (!src || !dst || dst.index == null || !dst.parentId) return;
-  if (!src.url && (await isInsideFolder(dst.parentId, id))) return;
-  const index = position === 'after' ? dst.index + 1 : dst.index;
-  await chrome.bookmarks.move(id, { parentId: dst.parentId, index });
 }

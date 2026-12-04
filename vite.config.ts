@@ -17,7 +17,6 @@ export default defineConfig({
     target: 'chrome110',
     rollupOptions: {
       input: {
-        newtab: resolve(__dirname, 'newtab.html'),
         popup: resolve(__dirname, 'popup.html'),
         options: resolve(__dirname, 'options.html'),
       },

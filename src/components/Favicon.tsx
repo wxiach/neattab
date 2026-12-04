@@ -40,7 +40,7 @@ export function Favicon({
       <span
         aria-hidden="true"
         className={cn(
-          'shrink-0 inline-flex items-center justify-center border border-line bg-subtle text-ink2 font-mono font-semibold select-none',
+          'shrink-0 inline-flex items-center justify-center rounded-none bg-hover text-ink3 font-mono font-semibold select-none',
           className,
         )}
       >
@@ -53,7 +53,7 @@ export function Favicon({
   return (
     <span
       className={cn(
-        'shrink-0 inline-flex items-center justify-center border border-line bg-[var(--ico-bg)] select-none overflow-hidden',
+        'shrink-0 inline-flex items-center justify-center rounded-none bg-[var(--ico-bg)] select-none overflow-hidden',
         tone === 'dark-color' && 'dark:bg-[var(--ico-bg-light)]',
         className,
       )}
@@ -62,6 +62,7 @@ export function Favicon({
         ref={imgRef}
         src={src}
         alt=""
+        draggable={false}
         loading="lazy"
         decoding="async"
         onError={() => setFailed(true)}

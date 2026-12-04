@@ -30,7 +30,7 @@ export async function requestDeepSeekPermission(): Promise<boolean> {
 }
 
 export function isAiReady(ai: AiConfig | undefined): boolean {
-  return Boolean(ai && ai.enabled && ai.apiKey.trim().length > 0);
+  return Boolean(ai && ai.apiKey.trim().length > 0);
 }
 
 interface ChatMessage {
@@ -42,11 +42,18 @@ interface DeepSeekResponse {
   choices?: Array<{
     message?: {
       content?: string;
+      reasoning_content?: string;
     };
   }>;
   error?: {
     message?: string;
   };
+}
+
+function toCleanId(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  return '';
 }
 
 function parseJsonLoose<T>(raw: string): T | null {
@@ -73,13 +80,14 @@ function parseJsonLoose<T>(raw: string): T | null {
 async function callDeepSeekJson<T>(
   ai: AiConfig,
   messages: ChatMessage[],
-  opts: { maxTokens?: number; timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ data: T; latencyMs: number }> {
+  opts: { maxTokens?: number; timeoutMs?: number; thinking?: boolean; signal?: AbortSignal } = {},
+): Promise<{ data: T; latencyMs: number; reasoning?: string }> {
   const apiKey = ai.apiKey.trim();
   if (!apiKey) throw new Error('未填写 DeepSeek API Key');
 
+  const enableThinking = Boolean(opts.thinking);
   const controller = new AbortController();
-  const timeoutMs = opts.timeoutMs ?? 8000;
+  const timeoutMs = opts.timeoutMs ?? (enableThinking ? 120_000 : 8000);
   const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
 
   const onExternalAbort = () => controller.abort(opts.signal?.reason);
@@ -92,15 +100,19 @@ async function callDeepSeekJson<T>(
   }
 
   const model = ai.model || 'deepseek-flash';
+  const supportsThinkingToggle = model === 'deepseek-flash' || model === 'deepseek-v4-pro';
   const payload: Record<string, unknown> = {
     model,
-    temperature: 0.1,
-    max_tokens: opts.maxTokens ?? 200,
+    max_tokens: opts.maxTokens ?? (enableThinking ? 16384 : 200),
     response_format: { type: 'json_object' },
     messages,
   };
-  if (model === 'deepseek-flash' || model === 'deepseek-v4-pro') {
-    payload.thinking = { type: 'disabled' };
+  if (supportsThinkingToggle) {
+    payload.thinking = { type: enableThinking ? 'enabled' : 'disabled' };
+  }
+  // 深度思考模式下 DeepSeek 忽略 temperature，仅在非思考模式传递
+  if (!enableThinking) {
+    payload.temperature = 0.1;
   }
 
   const started = performance.now();
@@ -131,10 +143,12 @@ async function callDeepSeekJson<T>(
     }
 
     const body = (await res.json()) as DeepSeekResponse;
-    const content = body.choices?.[0]?.message?.content || '';
+    const message = body.choices?.[0]?.message;
+    const content = message?.content || '';
+    const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content.trim() : undefined;
     const parsed = parseJsonLoose<T>(content);
     if (!parsed) throw new Error('AI 返回格式无法解析');
-    return { data: parsed, latencyMs };
+    return { data: parsed, latencyMs, reasoning };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     if (controller.signal.aborted) {
@@ -166,16 +180,10 @@ export async function testDeepSeekConnection(
   }
 }
 
-export interface SuggestedNewFolder {
-  parentId: string;
-  name: string;
-}
-
 export interface BookmarkAiSuggestion {
   folderId: string;
   title: string;
   reason: string;
-  newFolder?: SuggestedNewFolder;
   latencyMs: number;
 }
 
@@ -196,12 +204,11 @@ export async function suggestBookmarkWithDeepSeek(params: {
 
   const systemPrompt = [
     '你是浏览器书签整理助手。结合网页标题、网址、页面内容摘要与已有目录列表，返回严格 JSON：',
-    '{"folderId":"已有目录ID","title":"精简清晰的书签名称","reason":"10字以内简短理由","newFolder":null}',
+    '{"folderId":"已有目录ID","title":"精简清晰的书签名称","reason":"10字以内简短理由"}',
     '规则：',
-    '1. 优先从给定已有目录列表中选最贴切的 folderId（优先叶子目录，帖子/文章类优先选「阅读清单」类目录）。',
-    '2. 仅当所有已有目录都明显不匹配该网站主题时，才把 newFolder 设为 {"parentId":"上级一级目录ID或空字符串","name":"建议新分类名(2-8字)"}；否则 newFolder 必须为 null，切勿随意新建分类。',
-    '3. title 去掉未读数、营销口号、重复网站尾缀；若原标题含糊（如「首页/登录/工作台」），结合页面简介或正文给出准确简洁的名称（4-24 字，不凭空捏造）。',
-    '4. GitHub 仓库保留 owner/repo，内部系统（如 OA/ERP/UAT）保留公司名与系统缩写。',
+    '1. 必须从给定已有目录列表中选最贴切的 folderId（优先具体细分目录，帖子/文章类优先选「阅读清单」类目录）。',
+    '2. title 去掉未读数、营销口号、重复网站尾缀；若原标题含糊（如「首页/登录/工作台」），结合页面简介或正文给出准确简洁的名称（4-24 字，不凭空捏造）。',
+    '3. GitHub 仓库保留 owner/repo，内部系统（如 OA/ERP/UAT）保留公司名与系统缩写。',
   ].join('\n');
 
   const userLines = [
@@ -215,10 +222,9 @@ export async function suggestBookmarkWithDeepSeek(params: {
   userLines.push('可选目录（格式：ID|路径）：', folderLines || '(无子目录)');
 
   const { data, latencyMs } = await callDeepSeekJson<{
-    folderId?: string;
+    folderId?: string | number;
     title?: string;
     reason?: string;
-    newFolder?: { parentId?: string; name?: string } | null;
   }>(
     ai,
     [
@@ -229,25 +235,12 @@ export async function suggestBookmarkWithDeepSeek(params: {
   );
 
   const validIds = new Set(folders.map((f) => f.id));
-  const topIds = new Set(folders.filter((f) => f.depth === 1).map((f) => f.id));
-  const folderId = typeof data.folderId === 'string' && validIds.has(data.folderId.trim()) ? data.folderId.trim() : '';
+  const rawFid = toCleanId(data.folderId);
+  const folderId = rawFid && validIds.has(rawFid) ? rawFid : '';
   const title = typeof data.title === 'string' ? data.title.trim().slice(0, 80) : '';
   const reason = typeof data.reason === 'string' ? data.reason.trim().slice(0, 32) : 'DeepSeek 推荐';
 
-  let newFolder: SuggestedNewFolder | undefined;
-  if (data.newFolder && typeof data.newFolder === 'object' && typeof data.newFolder.name === 'string') {
-    const cleanName = data.newFolder.name.trim().slice(0, 20);
-    const pid = typeof data.newFolder.parentId === 'string' ? data.newFolder.parentId.trim() : '';
-    const safePid = pid && topIds.has(pid) ? pid : '';
-    const dupExists = folders.some(
-      (f) => !f.isRoot && f.title.toLowerCase() === cleanName.toLowerCase() && (safePid ? f.depth === 2 : f.depth === 1),
-    );
-    if (cleanName.length >= 2 && !dupExists) {
-      newFolder = { parentId: safePid, name: cleanName };
-    }
-  }
-
-  return { folderId, title, reason, newFolder, latencyMs };
+  return { folderId, title, reason, latencyMs };
 }
 
 export interface BatchRenameInput {
@@ -273,45 +266,123 @@ export interface BatchRenameSuggestion {
   changed: boolean;
 }
 
+/**
+ * 按目录聚类打包分批，让同目录书签尽量进入同一批次，保持命名风格与分类判断的一致性。
+ */
+export function chunkItemsByFolder(
+  items: BatchRenameInput[],
+  batchSize: number,
+): BatchRenameInput[][] {
+  const cap = Math.max(1, batchSize);
+  const groups = new Map<string, BatchRenameInput[]>();
+  for (const item of items) {
+    const key = item.folderId || '__root__';
+    const list = groups.get(key) || [];
+    list.push(item);
+    groups.set(key, list);
+  }
+
+  const chunks: BatchRenameInput[][] = [];
+  let current: BatchRenameInput[] = [];
+
+  for (const group of groups.values()) {
+    if (group.length > cap) {
+      if (current.length > 0) {
+        chunks.push(current);
+        current = [];
+      }
+      for (let i = 0; i < group.length; i += cap) {
+        chunks.push(group.slice(i, i + cap));
+      }
+      continue;
+    }
+
+    if (current.length > 0 && current.length + group.length > cap) {
+      chunks.push(current);
+      current = [];
+    }
+    current.push(...group);
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
 export async function batchSuggestRenames(params: {
   ai: AiConfig;
   items: BatchRenameInput[];
+  includeRename?: boolean;
   includeCategory?: boolean;
   folders?: Array<{ id: string; pathLabel: string }>;
   batchSize?: number;
+  concurrency?: number;
+  thinking?: boolean;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number, batchResults: BatchRenameSuggestion[]) => void;
 }): Promise<BatchRenameSuggestion[]> {
-  const { ai, items, includeCategory = false, folders = [], signal, onProgress } = params;
-  const batchSize = params.batchSize ?? 15;
-  const all: BatchRenameSuggestion[] = [];
+  const {
+    ai,
+    items,
+    includeRename = true,
+    includeCategory = false,
+    folders = [],
+    thinking = true,
+    signal,
+    onProgress,
+  } = params;
+
+  if (items.length === 0 || (!includeRename && !includeCategory)) {
+    return [];
+  }
+
+  const batchSize = params.batchSize ?? (thinking ? 30 : 20);
+  const concurrency = Math.max(1, Math.min(3, params.concurrency ?? 2));
 
   const folderById = new Map(folders.map((f) => [f.id, f.pathLabel]));
   const folderLines = folders.map((f) => `${f.id}|${f.pathLabel}`).join('\n');
 
-  const systemPrompt = includeCategory
-    ? [
-        '你是书签批量整理助手。为每条书签给出更简洁直观的名称，并在当前分类明显不合适时建议更贴切的目录，返回严格 JSON：',
-        '{"items":[{"id":"原ID","title":"建议名称","folderId":"建议目录ID","reason":"8字以内改动理由"}]}',
-        '规则：',
-        '1. 名称去掉未读数、SEO 营销语、多余的「首页/官网/登录」、冗余站点后缀；保留公司/环境名（OA/ERP/UAT）、GitHub owner/repo 与核心主题。',
-        '2. folderId 必须来自给定可选目录列表；若原目录已合理，直接返回原 folderId，不要为了移动而移动。',
-        '3. 名称与目录都无需调整时，原样返回原 title 与原 folderId（reason 填"无需调整"）。',
-        '4. 严禁遗漏或改写 id，必须为输入的每一条返回结果。',
-      ].join('\n')
-    : [
-        '你是书签批量命名规范化助手。为每条书签给出更简洁、直观、易扫描的名称，返回严格 JSON：',
-        '{"items":[{"id":"原ID","title":"建议名称","reason":"8字以内改动理由"}]}',
-        '规则：',
-        '1. 去掉未读数、SEO 营销语、多余的「首页/官网/登录」、冗余站点后缀。',
-        '2. 保留关键识别信息（如公司/环境名 OA/ERP/UAT、GitHub 的 owner/repo、具体工具或文档主题）。',
-        '3. 原标题已经足够简洁清晰时，直接保持原标题不变（reason 填"已简洁"）。',
-        '4. 严禁遗漏或改写 id，必须为输入的每一条返回结果。',
-      ].join('\n');
+  let systemPrompt: string;
+  if (includeRename && includeCategory) {
+    systemPrompt = [
+      '你是书签批量整理助手。为每条书签给出简洁统一的名称，并在当前分类明显不合适时建议更贴切的目录，返回严格 JSON：',
+      '{"items":[{"id":"原ID","title":"建议名称","folderId":"建议目录ID","reason":"8字以内改动理由"}]}',
+      '规则：',
+      '1. 名称去掉未读数、SEO 营销语、多余的「首页/官网/登录」、冗余站点后缀；同目录书签保持命名风格一致；保留公司/环境名（OA/ERP/UAT）、GitHub owner/repo 与核心主题。',
+      '2. folderId 必须来自给定可选目录列表（包含带「拟新建」标记的新目录）；优先归入具体的子目录（二级/三级细分目录），不要把适合子目录的书签堆回一级目录；若原目录在列表中且已合理，直接返回原 folderId，不要为了移动而移动。',
+      '3. 名称与目录都无需调整时，原样返回原 title 与原 folderId（reason 填"无需调整"）。',
+      '4. 严禁遗漏或改写 id，必须为输入的每一条返回结果。',
+    ].join('\n');
+  } else if (includeRename) {
+    systemPrompt = [
+      '你是书签批量命名规范化助手。为每条书签给出更简洁、直观、同目录风格统一的名称，返回严格 JSON：',
+      '{"items":[{"id":"原ID","title":"建议名称","reason":"8字以内改动理由"}]}',
+      '规则：',
+      '1. 去掉未读数、SEO 营销语、多余的「首页/官网/登录」、冗余站点后缀。',
+      '2. 保留关键识别信息（如公司/环境名 OA/ERP/UAT、GitHub 的 owner/repo、具体工具或文档主题）。',
+      '3. 原标题已经足够简洁清晰时，直接保持原标题不变（reason 填"已简洁"）。',
+      '4. 严禁遗漏或改写 id，必须为输入的每一条返回结果。',
+    ].join('\n');
+  } else {
+    systemPrompt = [
+      '你是书签批量归类助手。检查每条书签当前所在目录，仅在分类明显不合理或有更匹配目录时建议调整目录，返回严格 JSON：',
+      '{"items":[{"id":"原ID","folderId":"建议目录ID","reason":"8字以内改动理由"}]}',
+      '规则：',
+      '1. folderId 必须来自给定可选目录列表（包含带「拟新建」标记的新目录）；优先归入具体的二级或三级细分目录，减少直接堆在一级目录下的零散书签。',
+      '2. 若原目录已在可选列表中且归类合理，直接返回原 folderId（reason 填"无需调整"），不要为了移动而移动。',
+      '3. 严禁遗漏或改写 id，必须为输入的每一条返回结果。',
+    ].join('\n');
+  }
 
-  for (let offset = 0; offset < items.length; offset += batchSize) {
+  const chunks = chunkItemsByFolder(items, batchSize);
+  const resultsByChunk: BatchRenameSuggestion[][] = new Array(chunks.length);
+  let nextChunkIdx = 0;
+  let completedItems = 0;
+
+  const processChunk = async (chunkIdx: number) => {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const chunk = items.slice(offset, offset + batchSize);
+    const chunk = chunks[chunkIdx];
     const payload = chunk.map((it) => ({
       id: it.id,
       folderId: it.folderId,
@@ -324,33 +395,55 @@ export async function batchSuggestRenames(params: {
       ? `可选目录（ID|路径）：\n${folderLines}\n\n待整理书签：\n${JSON.stringify(payload)}`
       : JSON.stringify(payload);
 
-    const { data } = await callDeepSeekJson<{
-      items?: Array<{ id?: string; title?: string; folderId?: string; reason?: string }>;
-    }>(
-      ai,
-      [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userContent },
-      ],
-      { maxTokens: Math.min(2200, chunk.length * 100 + 160), timeoutMs: 25000, signal },
-    );
+    type BatchApiPayload = {
+      items?: Array<{ id?: string | number; title?: string; folderId?: string | number; reason?: string }>;
+    };
+
+    let data: BatchApiPayload | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await callDeepSeekJson<BatchApiPayload>(
+          ai,
+          [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+          ],
+          {
+            thinking,
+            maxTokens: thinking ? 16384 : Math.min(2600, chunk.length * 100 + 200),
+            timeoutMs: thinking ? 120_000 : 30_000,
+            signal,
+          },
+        );
+        data = res.data;
+        break;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        const msg = err instanceof Error ? err.message : '';
+        // 认证/余额错误直接上抛，瞬时超时/限流/解析抖动重试一次
+        if (attempt === 1 || /API Key|余额不足/.test(msg)) throw err;
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
 
     const byId = new Map<string, { title: string; folderId: string; reason: string }>();
-    for (const row of Array.isArray(data.items) ? data.items : []) {
-      if (row && typeof row.id === 'string' && typeof row.title === 'string' && row.title.trim()) {
-        const fid = typeof row.folderId === 'string' ? row.folderId.trim() : '';
-        byId.set(row.id, {
-          title: row.title.trim().slice(0, 80),
-          folderId: fid && folderById.has(fid) ? fid : '',
-          reason: typeof row.reason === 'string' ? row.reason.trim().slice(0, 28) : '',
-        });
-      }
+    for (const row of Array.isArray(data?.items) ? data.items : []) {
+      if (!row) continue;
+      const id = toCleanId(row.id);
+      if (!id) continue;
+      const fid = toCleanId(row.folderId);
+      const cleanTitle = typeof row.title === 'string' ? row.title.trim().slice(0, 80) : '';
+      byId.set(id, {
+        title: cleanTitle,
+        folderId: fid && folderById.has(fid) ? fid : '',
+        reason: typeof row.reason === 'string' ? row.reason.trim().slice(0, 28) : '',
+      });
     }
 
     const batchResults: BatchRenameSuggestion[] = chunk.map((src) => {
       const hit = byId.get(src.id);
-      const suggestedTitle = hit ? hit.title : src.title;
-      const titleChanged = suggestedTitle !== src.title;
+      const suggestedTitle = includeRename && hit?.title ? hit.title : src.title;
+      const titleChanged = includeRename && suggestedTitle !== src.title;
       const suggestedFolderId = includeCategory && hit?.folderId ? hit.folderId : src.folderId;
       const folderChanged = includeCategory && suggestedFolderId !== src.folderId;
       const suggestedFolderPath = folderById.get(suggestedFolderId) || src.folderPath;
@@ -366,19 +459,38 @@ export async function batchSuggestRenames(params: {
         originalTitle: src.title,
         suggestedTitle,
         titleChanged,
-        reason: hit?.reason || (changed ? (folderChanged && !titleChanged ? '建议归类' : '精简整理') : '无需调整'),
+        reason:
+          hit?.reason ||
+          (changed ? (folderChanged && !titleChanged ? '建议归类' : '精简整理') : '无需调整'),
         changed,
       };
     });
 
-    all.push(...batchResults);
-    onProgress?.(Math.min(offset + chunk.length, items.length), items.length, batchResults);
-  }
+    resultsByChunk[chunkIdx] = batchResults;
+    completedItems += chunk.length;
+    onProgress?.(Math.min(completedItems, items.length), items.length, batchResults);
+  };
 
-  return all;
+  const workerCount = Math.min(concurrency, chunks.length);
+  const workers: Promise<void>[] = [];
+  for (let w = 0; w < workerCount; w += 1) {
+    workers.push(
+      (async () => {
+        while (nextChunkIdx < chunks.length) {
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const idx = nextChunkIdx;
+          nextChunkIdx += 1;
+          await processChunk(idx);
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+
+  return resultsByChunk.flat();
 }
 
-export type FolderAuditActionType = 'merge' | 'delete_empty' | 'rename' | 'create';
+export type FolderAuditActionType = 'merge' | 'delete_empty' | 'rename' | 'create' | 'move_folder';
 
 export interface FolderAuditSuggestion {
   uid: string;
@@ -390,10 +502,13 @@ export interface FolderAuditSuggestion {
   sourceCount?: number;
   targetId?: string;
   targetPath?: string;
-  // delete_empty / rename
+  // delete_empty / rename / move_folder
   folderId?: string;
   folderPath?: string;
   newName?: string;
+  // move_folder
+  targetParentId?: string;
+  targetParentPath?: string;
   // create
   parentId?: string;
   parentPath?: string;
@@ -434,18 +549,33 @@ export async function auditFolderStructure(params: {
     return false;
   };
 
+  // 计算每个目录的子树最大相对深度（叶子目录为 1，含一层子目录为 2）
+  const subtreeHeight = (folderId: string): number => {
+    let maxChild = 0;
+    for (const f of folders) {
+      if (f.parentId === folderId) {
+        maxChild = Math.max(maxChild, subtreeHeight(f.id));
+      }
+    }
+    return 1 + maxChild;
+  };
+
   const systemPrompt = [
-    '你是书签目录结构规划师。分析用户的完整书签目录树，提出克制、高价值的目录结构优化建议，返回严格 JSON：',
-    '{"summary":"一句话总体评价","suggestions":[...]}',
-    '每条 suggestion 只能是以下 4 种格式之一：',
-    '1. 合并重复或过碎目录：{"type":"merge","sourceId":"被合并目录ID","targetId":"目标目录ID","reason":"15字内理由"}',
-    '2. 清理空目录：{"type":"delete_empty","folderId":"totalCount为0的空目录ID","reason":"15字内理由"}',
-    '3. 规范目录名称：{"type":"rename","folderId":"目录ID","newName":"新名称","reason":"15字内理由"}',
-    '4. 拆分过载目录或新建缺失分类：{"type":"create","parentId":"上级目录ID或根目录ID","newName":"新分类名","moveBookmarkIds":["要移入的书签ID"],"reason":"15字内理由"}',
-    '原则：',
-    '- 严禁编造不存在的目录 ID 或书签 ID；不要为了改而改，结构已合理可返回空数组。',
-    '- merge 时 targetId 不能是 sourceId 或其子目录；delete_empty 只能用于 totalCount 为 0 的目录。',
-    '- 最多给出 12 条最值得执行的建议。',
+    '你是书签目录结构规划师。深度分析用户的完整书签目录树，按「少一级、细子级」原则提出克制、高价值的目录结构优化建议，返回严格 JSON：',
+    '{"summary":"20~50字具体结构诊断评价","suggestions":[...]}',
+    '每条 suggestion 只能是以下 5 种格式之一：',
+    '1. 调整目录上级（整体归入其他目录作为子分类）：{"type":"move_folder","folderId":"目录ID","targetParentId":"目标上级目录ID","reason":"15字内理由"}',
+    '2. 拆分或新建细分目录：{"type":"create","parentId":"根目录ID或一级/二级目录ID","newName":"新分类名","moveBookmarkIds":["要移入的书签ID"],"reason":"15字内理由"}',
+    '3. 合并同义重复或过深目录：{"type":"merge","sourceId":"被合并目录ID","targetId":"目标目录ID","reason":"15字内理由"}',
+    '4. 清理空目录：{"type":"delete_empty","folderId":"totalCount为0的空目录ID","reason":"15字内理由"}',
+    '5. 规范目录名称：{"type":"rename","folderId":"目录ID","newName":"新名称","reason":"15字内理由"}',
+    '核心规划原则（务必严格遵守）：',
+    '- 【支持 2~3 级原生目录】：允许并尊重合理的二级、三级细分目录，不要强行把清晰的三级目录拍平；仅对 4 级及以上的过深嵌套建议适当收敛。',
+    '- 【一级分类宁少勿多】：一级分类展示在浏览器书签栏，建议收敛在 5~8 个清晰大类。当一级分类过多时，优先使用 move_folder 把细粒度一级目录整体收拢为相关一级目录下的子分组，而不是用 merge 把书签打散混进大目录。',
+    '- 【二级/三级分类宁细勿粗】：子分类用于精准定位，必须保留足够细的颗粒度！严禁仅仅因为某个子目录条目少（如 2~5 条）就把它 merge 进父目录或其他主题不同的目录。只有两个目录明显同义重复（如「AI对话」与「AI聊天」）时才使用 merge。',
+    '- 【鼓励细化过载目录】：若某个一级目录直接堆放了较多未细分书签（directCount >= 8），或某个二级目录主题混杂且条目较多（directCount >= 12），鼓励用 create 新建清晰的二级/三级分组并列出 moveBookmarkIds。',
+    '- 严禁编造不存在的目录 ID 或书签 ID；严禁新建与已有目录重名或高度同义的目录；delete_empty 只能用于 totalCount 为 0 的目录；结构已合理可返回空数组。',
+    '- 最多给出 16 条最值得执行的建议。',
   ].join('\n');
 
   const compactTree = folders.map((f) => ({
@@ -455,7 +585,7 @@ export async function auditFolderStructure(params: {
     path: f.path,
     directCount: f.directCount,
     totalCount: f.totalCount,
-    samples: f.samples.slice(0, 12),
+    samples: f.samples.slice(0, 40),
   }));
 
   const { data } = await callDeepSeekJson<{
@@ -470,11 +600,14 @@ export async function auditFolderStructure(params: {
         content: `根目录 ID：${rootId}\n当前目录结构：\n${JSON.stringify(compactTree)}`,
       },
     ],
-    { maxTokens: 2000, timeoutMs: 25000, signal },
+    { thinking: true, maxTokens: 16384, timeoutMs: 120_000, signal },
   );
 
   const suggestions: FolderAuditSuggestion[] = [];
   const seenKey = new Set<string>();
+  const mergedSourceIds = new Set<string>();
+  const movedFolderIds = new Set<string>();
+  const moveTargetParentIds = new Set<string>();
   let seq = 0;
 
   for (const raw of Array.isArray(data.suggestions) ? data.suggestions : []) {
@@ -483,14 +616,16 @@ export async function auditFolderStructure(params: {
     const reason = String(raw.reason || '').trim().slice(0, 48) || '结构优化';
 
     if (type === 'merge') {
-      const sourceId = String(raw.sourceId || '').trim();
-      const targetId = String(raw.targetId || '').trim();
+      const sourceId = toCleanId(raw.sourceId);
+      const targetId = toCleanId(raw.targetId);
       const src = byId.get(sourceId);
       const dst = byId.get(targetId);
       if (!src || !dst || sourceId === targetId || isDescendant(targetId, sourceId)) continue;
+      if (mergedSourceIds.has(sourceId)) continue;
       const k = `merge:${sourceId}:${targetId}`;
       if (seenKey.has(k)) continue;
       seenKey.add(k);
+      mergedSourceIds.add(sourceId);
       suggestions.push({
         uid: `aud-${++seq}`,
         type: 'merge',
@@ -502,7 +637,7 @@ export async function auditFolderStructure(params: {
         reason,
       });
     } else if (type === 'delete_empty') {
-      const folderId = String(raw.folderId || '').trim();
+      const folderId = toCleanId(raw.folderId);
       const f = byId.get(folderId);
       const isProtected = /^(阅读清单|稍后阅读|Reading List)$/i.test(f?.title || '');
       if (!f || f.totalCount > 0 || isProtected) continue;
@@ -517,7 +652,7 @@ export async function auditFolderStructure(params: {
         reason,
       });
     } else if (type === 'rename') {
-      const folderId = String(raw.folderId || '').trim();
+      const folderId = toCleanId(raw.folderId);
       const newName = String(raw.newName || '').trim().slice(0, 24);
       const f = byId.get(folderId);
       if (!f || !newName || newName === f.title) continue;
@@ -533,14 +668,16 @@ export async function auditFolderStructure(params: {
         reason,
       });
     } else if (type === 'create') {
-      const pid = String(raw.parentId || rootId).trim();
-      const validParent = pid === rootId || byId.has(pid);
-      const parentId = validParent ? pid : rootId;
+      const pid = toCleanId(raw.parentId) || rootId;
+      const parentFolder = byId.get(pid);
+      // 支持原生 1~3 级目录：允许在根目录、一级目录或二级目录下创建
+      if (pid !== rootId && (!parentFolder || parentFolder.depth >= 3)) continue;
+      const parentId = pid === rootId ? rootId : parentFolder!.id;
       const newName = String(raw.newName || '').trim().slice(0, 24);
       if (!newName) continue;
       const moveBookmarkIds = Array.isArray(raw.moveBookmarkIds)
         ? raw.moveBookmarkIds
-            .map((x) => String(x || '').trim())
+            .map((x) => toCleanId(x))
             .filter((id) => allBookmarkIds.has(id))
         : [];
       const k = `cre:${parentId}:${newName.toLowerCase()}`;
@@ -557,13 +694,48 @@ export async function auditFolderStructure(params: {
         moveCount: moveBookmarkIds.length,
         reason,
       });
+    } else if (type === 'move_folder') {
+      const folderId = toCleanId(raw.folderId);
+      const targetParentId = toCleanId(raw.targetParentId);
+      const src = byId.get(folderId);
+      const dstParent = byId.get(targetParentId);
+      // 保持结果层级 <= 3，避免循环与链式降级
+      if (
+        !src ||
+        !dstParent ||
+        folderId === targetParentId ||
+        src.parentId === targetParentId ||
+        isDescendant(targetParentId, folderId) ||
+        dstParent.depth + subtreeHeight(folderId) > 3 ||
+        mergedSourceIds.has(folderId) ||
+        mergedSourceIds.has(targetParentId) ||
+        movedFolderIds.has(targetParentId) ||
+        moveTargetParentIds.has(folderId)
+      ) {
+        continue;
+      }
+      const k = `move:${folderId}`;
+      if (seenKey.has(k)) continue;
+      seenKey.add(k);
+      movedFolderIds.add(folderId);
+      moveTargetParentIds.add(targetParentId);
+      suggestions.push({
+        uid: `aud-${++seq}`,
+        type: 'move_folder',
+        folderId,
+        folderPath: src.path,
+        sourceCount: src.totalCount,
+        targetParentId,
+        targetParentPath: dstParent.path,
+        reason,
+      });
     }
   }
 
   // 兜底补充遗漏的纯空目录建议（跳过稍后阅读等内置语义目录）
   for (const f of folders) {
     if (/^(阅读清单|稍后阅读|Reading List)$/i.test(f.title)) continue;
-    if (f.totalCount === 0 && !seenKey.has(`del:${f.id}`)) {
+    if (f.totalCount === 0 && !seenKey.has(`del:${f.id}`) && !mergedSourceIds.has(f.id)) {
       seenKey.add(`del:${f.id}`);
       suggestions.push({
         uid: `aud-${++seq}`,
@@ -576,151 +748,9 @@ export async function auditFolderStructure(params: {
   }
 
   return {
-    summary: String(data.summary || '').trim() || (suggestions.length ? `发现 ${suggestions.length} 项可优化建议` : '当前目录结构很清晰，暂无需要调整的项。'),
+    summary:
+      String(data.summary || '').trim() ||
+      (suggestions.length ? `发现 ${suggestions.length} 项可优化建议` : '当前目录结构很清晰，暂无需要调整的项。'),
     suggestions,
   };
-}
-
-export interface SemanticSearchItem {
-  id: string;
-  title: string;
-  host: string;
-  folderPath: string;
-}
-
-export interface SemanticSearchHit {
-  id: string;
-  reason: string;
-}
-
-/**
- * 按需 AI 语义搜索：仅在用户主动触发时调用，根据用户自然语言描述在书签清单中召回最相关的条目。
- */
-export async function semanticSearchBookmarks({
-  ai,
-  query,
-  items,
-  limit = 12,
-  signal,
-}: {
-  ai: AiConfig;
-  query: string;
-  items: SemanticSearchItem[];
-  limit?: number;
-  signal?: AbortSignal;
-}): Promise<SemanticSearchHit[]> {
-  const q = query.trim();
-  if (!q || items.length === 0) return [];
-
-  const capped = items.slice(0, 350);
-  const validIds = new Set(capped.map((it) => it.id));
-  const listText = capped
-    .map((it) => `${it.id} | ${it.title} | ${it.host} | ${it.folderPath}`)
-    .join('\n');
-
-  const systemPrompt = [
-    '你是浏览器书签语义搜索助手，需要根据用户真正想办的事，从候选书签中找出**确实能帮上忙**的网站。',
-    '规则：',
-    '1. 先在 intent 字段用一句话还原用户的真实意图与同义概念（例如「税号」= 查询企业纳税人识别号/工商开票信息），再结合各网站和工具的实际用途做匹配（如天眼查可查企业税号、法人与工商信息）。',
-    '2. 只有当该网站本身确实能解决核心需求时才入选；**严禁**仅仅因为标题或目录带有泛词（如「查询」「工具」「系统」「平台」「文档」「管理」）就拉入用途无关的网站（例如搜「查询税号」时，仅用于查银行开户行联行号的「银行联行号查询」不得入选）。',
-    `3. 按相关度从高到低排序，最多返回 ${limit} 条；确实没有能解决该需求的书签时返回空数组。`,
-    '4. 每条 reason 须直白说明该网站如何满足需求（6~14字），不要写「同类工具」「业务查询类」这类空泛理由。',
-    '严格返回 JSON：{"intent":"用户真实意图","matches":[{"id":"书签ID","reason":"具体匹配理由"}]}',
-  ].join('\n');
-
-  const userPrompt = `用户搜索：${q}\n\n候选书签（格式：id | 标题 | 域名 | 所属目录）：\n${listText}`;
-
-  const { data } = await callDeepSeekJson<{
-    intent?: string;
-    matches?: Array<{ id?: string; reason?: string }>;
-  }>(
-    ai,
-    [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    { maxTokens: 600, timeoutMs: 15000, signal },
-  );
-
-  const rawList = Array.isArray(data?.matches) ? data.matches : [];
-  const seen = new Set<string>();
-  const hits: SemanticSearchHit[] = [];
-
-  for (const row of rawList) {
-    const id = String(row?.id || '').trim();
-    if (!id || !validIds.has(id) || seen.has(id)) continue;
-    seen.add(id);
-    hits.push({
-      id,
-      reason: String(row?.reason || '').trim().slice(0, 18) || '语义相关',
-    });
-    if (hits.length >= limit) break;
-  }
-
-  return hits;
-}
-
-export interface AiSmartImportItem {
-  title: string;
-  url: string;
-  folderPath: string;
-}
-
-/**
- * 智能导入 AI 解析：将任意格式的文本（聊天记录、笔记、纯网址、非规范文档）提取为
- * 规范标题 + 链接，并结合用户现有目录推荐归类路径。
- */
-export async function parseImportTextWithAi({
-  ai,
-  rawText,
-  existingFolders,
-  signal,
-}: {
-  ai: AiConfig;
-  rawText: string;
-  existingFolders: string[];
-  signal?: AbortSignal;
-}): Promise<AiSmartImportItem[]> {
-  const clipped = rawText.trim().slice(0, 14000);
-  if (!clipped) return [];
-
-  const folderList = existingFolders.length
-    ? existingFolders.slice(0, 80).join('\n')
-    : '（当前暂无分组，可按主题建议 1~2 级简洁中文分组名，如「开发 / 工具」）';
-
-  const systemPrompt = [
-    '你是浏览器书签整理专家，需要从用户粘贴的任意文本（可能是笔记、聊天记录、Markdown、链接列表等）中提取所有有效的 http/https 书签并完成命名和分类。',
-    '',
-    '规则：',
-    '1. 只保留原文中真实出现的 http/https 链接，绝不编造或篡改 URL，同一 URL 去重保留一条。',
-    '2. title 要简洁清晰（4~24 字，去掉“首页/官网/欢迎访问”等套话；若原文没写标题，根据上下文与域名拟定清晰名称）。',
-    '3. folderPath 优先复用【现有目录】中完全一致的路径；都不合适时，建议简洁的 1~2 级中文路径（如「效率 / 工具」）；无法归类填「未分组」。',
-    '4. 严格输出 JSON：{"items":[{"title":"...","url":"https://...","folderPath":"开发 / 工具"}]}。',
-  ].join('\n');
-
-  const { data } = await callDeepSeekJson<{
-    items?: Array<{ title?: string; url?: string; folderPath?: string }>;
-  }>(
-    ai,
-    [
-      { role: 'system', content: systemPrompt },
-      {
-        role: 'user',
-        content: `现有目录：\n${folderList}\n\n待解析内容：\n${clipped}`,
-      },
-    ],
-    { maxTokens: 3200, timeoutMs: 30000, signal },
-  );
-
-  const seen = new Set<string>();
-  const out: AiSmartImportItem[] = [];
-  for (const row of Array.isArray(data.items) ? data.items : []) {
-    const url = String(row?.url || '').trim();
-    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
-    seen.add(url);
-    const title = String(row?.title || '').trim().slice(0, 48) || url;
-    const folderPath = String(row?.folderPath || '').trim() || '未分组';
-    out.push({ title, url, folderPath });
-  }
-  return out;
 }

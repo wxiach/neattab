@@ -9,59 +9,35 @@ import {
   Pencil,
   RotateCcw,
   Sparkles,
-  Star,
-  Trash2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/select';
-import { Segmented } from '@/components/ui/segmented';
 import { Favicon } from '@/components/Favicon';
-import { ExternalInputArea } from '@/components/batch/ExternalInputArea';
-import { ExternalReviewList } from '@/components/batch/ExternalReviewList';
 import {
   auditFolderStructure,
   batchSuggestRenames,
   isAiReady,
-  parseImportTextWithAi,
   requestDeepSeekPermission,
   type AuditFolderSummary,
   type BatchRenameSuggestion,
   type FolderAuditSuggestion,
 } from '@/lib/ai';
 import {
-  applyBookmarkRenames,
-  applyExternalImports,
-  applyFolderAudit,
-  buildExistingUrlPathMap,
-  buildExternalCandidates,
-  type ExternalBookmarkCandidate,
+  applyUnifiedOrganizePlan,
+  buildProjectedFolders,
   type FlatFolderOption,
   type ScopeOption,
 } from '@/lib/batchApply';
 import { findNode } from '@/lib/bookmarks';
-import {
-  applyDuplicateCleanup,
-  scanDuplicateBookmarks,
-  type DuplicateAction,
-  type DuplicateCleanupAction,
-  type DuplicateGroup,
-} from '@/lib/dedup';
+import { scanDuplicateBookmarks, type DuplicateGroup } from '@/lib/dedup';
 import { saveSnapshot } from '@/lib/snapshots';
-import {
-  applyImport,
-  buildParsedImportFromPathItems,
-  detectAndParseImport,
-  type DetectedImportFormat,
-  type ImportResult,
-  type ParsedImportData,
-} from '@/lib/transfer';
+import { normalizeUrlForDedup } from '@/lib/urlRules';
 import type { AiConfig, BookmarkItem, FolderNode } from '@/lib/types';
 import { cn } from '@/lib/cn';
 
-type SourceMode = 'existing' | 'external';
 type ResultCategory = 'bookmarks' | 'folders' | 'duplicates';
 
 interface EditableRenameRow extends BatchRenameSuggestion {
@@ -76,21 +52,17 @@ interface SelectableAuditRow extends FolderAuditSuggestion {
   selected: boolean;
 }
 
-interface DupEntryChoice {
-  selected: boolean;
-  action: DuplicateAction;
-}
-
 interface DupGroupState {
   group: DuplicateGroup;
   keepId: string;
-  choices: Record<string, DupEntryChoice>;
+  selectedDelete: Record<string, boolean>;
 }
 
 const AUDIT_BADGE: Record<
   FolderAuditSuggestion['type'],
   { label: string; variant: 'warning' | 'danger' | 'info' | 'success' }
 > = {
+  move_folder: { label: '归入上级', variant: 'info' },
   merge: { label: '合并', variant: 'warning' },
   delete_empty: { label: '删空目录', variant: 'danger' },
   rename: { label: '目录改名', variant: 'info' },
@@ -99,12 +71,12 @@ const AUDIT_BADGE: Record<
 
 function buildInitialDupStates(groups: DuplicateGroup[]): DupGroupState[] {
   return groups.map((group) => {
-    const choices: Record<string, DupEntryChoice> = {};
+    const selectedDelete: Record<string, boolean> = {};
     for (const entry of group.entries) {
       if (entry.id === group.defaultKeepId) continue;
-      choices[entry.id] = { selected: true, action: 'delete' };
+      selectedDelete[entry.id] = true;
     }
-    return { group, keepId: group.defaultKeepId, choices };
+    return { group, keepId: group.defaultKeepId, selectedDelete };
   });
 }
 
@@ -159,37 +131,27 @@ function AffectedBookmarkList({ items, emptyText }: { items: BookmarkItem[]; emp
 }
 
 export function UnifiedOrganizeTab({
-  open,
   ai,
   rootId,
   tops,
-  loose,
-  favorites,
   scopes,
   flatFolders,
   auditFolders,
   busy,
   onBusyChange,
   onOpenAiSettings,
-  onCancel,
   onApplied,
-  onReplaced,
 }: {
-  open: boolean;
   ai: AiConfig;
   rootId: string;
   tops: FolderNode[];
-  loose: BookmarkItem[];
-  favorites: string[];
   scopes: ScopeOption[];
   flatFolders: FlatFolderOption[];
   auditFolders: AuditFolderSummary[];
   busy: boolean;
   onBusyChange: (busy: boolean) => void;
   onOpenAiSettings: () => void;
-  onCancel: () => void;
   onApplied: (summary: string) => void;
-  onReplaced: (res: ImportResult) => void;
 }) {
   const defaultScopeId = useMemo(
     () => scopes.find((s) => s.id === '__all__')?.id || scopes[0]?.id || '__all__',
@@ -199,72 +161,62 @@ export function UnifiedOrganizeTab({
     () => indexBookmarksByFolder(tops),
     [tops],
   );
-  const existingUrlsMap = useMemo(() => buildExistingUrlPathMap(tops, loose), [tops, loose]);
-  const folderPathById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const f of flatFolders) map.set(f.id, f.pathLabel);
-    return map;
-  }, [flatFolders]);
-  const existingFolderLabels = useMemo(() => flatFolders.map((f) => f.pathLabel), [flatFolders]);
 
-  // 共享流水线状态
-  const [source, setSource] = useState<SourceMode>('existing');
   const [scopeId, setScopeId] = useState(defaultScopeId);
   const [phase, setPhase] = useState<'idle' | 'running' | 'review' | 'applying'>('idle');
   const [stageText, setStageText] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // 来源 A：已有书签整理状态
+  // 按需整理维度（重复扫描始终本地运行）
+  const [optRename, setOptRename] = useState(true);
+  const [optCategory, setOptCategory] = useState(true);
+  const [optAudit, setOptAudit] = useState(true);
+
   const [activeCat, setActiveCat] = useState<ResultCategory>('bookmarks');
+  const [auditSummary, setAuditSummary] = useState('');
   const [dupStates, setDupStates] = useState<DupGroupState[]>([]);
   const [auditRows, setAuditRows] = useState<SelectableAuditRow[]>([]);
   const [renameRows, setRenameRows] = useState<EditableRenameRow[]>([]);
   const [onlyChanged, setOnlyChanged] = useState(true);
 
-  // 来源 B：外部内容整理状态
-  const [extRawText, setExtRawText] = useState('');
-  const [extFileMeta, setExtFileMeta] = useState<{ name: string; size: number } | null>(null);
-  const [extFormat, setExtFormat] = useState<DetectedImportFormat | null>(null);
-  const [extRawParsed, setExtRawParsed] = useState<ParsedImportData | null>(null);
-  const [extRows, setExtRows] = useState<ExternalBookmarkCandidate[]>([]);
-  const [extHideDups, setExtHideDups] = useState(true);
-  const [extWriteMode, setExtWriteMode] = useState<'merge' | 'replace'>('merge');
+  const projectedFolders = useMemo(
+    () => buildProjectedFolders(flatFolders, auditRows.filter((r) => r.selected), rootId),
+    [flatFolders, auditRows, rootId],
+  );
+
+  const selectableFolders = useMemo(() => {
+    const out: FlatFolderOption[] = [...projectedFolders];
+    const seen = new Set(out.map((f) => f.id));
+    for (const f of flatFolders) {
+      if (!seen.has(f.id)) {
+        seen.add(f.id);
+        out.push(f);
+      }
+    }
+    return out;
+  }, [projectedFolders, flatFolders]);
+
+  const folderPathById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of selectableFolders) map.set(f.id, f.pathLabel);
+    return map;
+  }, [selectableFolders]);
 
   const abortRef = useRef<AbortController | null>(null);
   const aiReady = isAiReady(ai);
 
-  const liveExtProbe = useMemo(
-    () => (extRawText.trim() ? detectAndParseImport(extRawText) : null),
-    [extRawText],
-  );
-
-  const defaultScopeIdRef = useRef(defaultScopeId);
-  defaultScopeIdRef.current = defaultScopeId;
+  useEffect(() => {
+    if (!scopes.some((s) => s.id === scopeId)) {
+      setScopeId(defaultScopeId);
+    }
+  }, [scopes, scopeId, defaultScopeId]);
 
   useEffect(() => {
-    if (open) {
-      setSource('existing');
-      setScopeId(defaultScopeIdRef.current);
-      setPhase('idle');
-      setStageText('');
-      setErrorMsg('');
-      setActiveCat('bookmarks');
-      setDupStates([]);
-      setAuditRows([]);
-      setRenameRows([]);
-      setOnlyChanged(true);
-      setExtRawText('');
-      setExtFileMeta(null);
-      setExtFormat(null);
-      setExtRawParsed(null);
-      setExtRows([]);
-      setExtHideDups(true);
-      setExtWriteMode('merge');
-    } else {
+    return () => {
       abortRef.current?.abort();
       abortRef.current = null;
-    }
-  }, [open]);
+    };
+  }, []);
 
   useEffect(() => {
     onBusyChange(phase === 'running' || phase === 'applying');
@@ -287,7 +239,7 @@ export function UnifiedOrganizeTab({
       for (const entry of st.group.entries) {
         if (entry.id === st.keepId) continue;
         dupTotal += 1;
-        if (st.choices[entry.id]?.selected) dupSelected += 1;
+        if (st.selectedDelete[entry.id]) dupSelected += 1;
       }
     }
 
@@ -309,27 +261,10 @@ export function UnifiedOrganizeTab({
     };
   }, [dupStates, auditRows, renameRows]);
 
-  const extCounts = useMemo(() => {
-    const total = extRows.length;
-    const dupCount = extRows.filter((r) => r.isDuplicate).length;
-    const newCount = total - dupCount;
-    const selected = extRows.filter((r) => r.selected && r.draftTitle.trim()).length;
-    const visible = extHideDups ? extRows.filter((r) => !r.isDuplicate) : extRows;
-    const allVisibleSelected = visible.length > 0 && visible.every((r) => r.selected);
-    return { total, dupCount, newCount, selected, visibleCount: visible.length, allVisibleSelected };
-  }, [extRows, extHideDups]);
-
-  const handleSwitchSource = (next: SourceMode) => {
-    if (busy || next === source) return;
-    setSource(next);
-    setPhase('idle');
-    setErrorMsg('');
-    setStageText('');
-  };
-
-  /** 入口 1：整理已有书签（重复扫描 + 目录体检 + 命名归类一体） */
+  /** 智能整理流水线：规范化去重 → 深度思考目录规划 → 基于预期目录聚类并发整理书签 */
   const runExistingOrganize = async (ac: AbortController) => {
     if (!activeScope) return;
+    setAuditSummary('');
     setDupStates([]);
     setAuditRows([]);
     setRenameRows([]);
@@ -337,6 +272,7 @@ export function UnifiedOrganizeTab({
     let foundDup = 0;
     let foundAudit = 0;
     let foundRename = 0;
+    const dupDropIds = new Set<string>();
 
     setStageText('正在扫描重复书签…');
     if (typeof chrome !== 'undefined' && typeof chrome.bookmarks?.getTree === 'function') {
@@ -344,18 +280,23 @@ export function UnifiedOrganizeTab({
       const rootNode = findNode(treeRoot, rootId) || treeRoot?.children?.[0];
       if (rootNode) {
         const dupRes = scanDuplicateBookmarks(rootNode);
-        const scopeUrlSet = new Set(activeScope.items.map((it) => it.url));
+        const scopeNormSet = new Set(activeScope.items.map((it) => normalizeUrlForDedup(it.url)));
         const filteredGroups =
           activeScope.id === '__all__'
             ? dupRes.groups
-            : dupRes.groups.filter((g) => scopeUrlSet.has(g.url));
+            : dupRes.groups.filter((g) => scopeNormSet.has(normalizeUrlForDedup(g.url)));
         foundDup = filteredGroups.length;
+        for (const g of filteredGroups) {
+          for (const entry of g.entries) {
+            if (entry.id !== g.defaultKeepId) dupDropIds.add(entry.id);
+          }
+        }
         setDupStates(buildInitialDupStates(filteredGroups));
-        if (foundDup > 0 && !aiReady) setActiveCat('duplicates');
       }
     }
 
     if (!aiReady) {
+      if (foundDup > 0) setActiveCat('duplicates');
       setPhase('review');
       return;
     }
@@ -363,12 +304,16 @@ export function UnifiedOrganizeTab({
     const granted = await requestDeepSeekPermission();
     if (!granted) {
       setErrorMsg('未授予模型接口权限，本次仅完成本地重复书签扫描。');
+      if (foundDup > 0) setActiveCat('duplicates');
       setPhase('review');
       return;
     }
 
-    if (activeScope.id === '__all__' && auditFolders.length > 0) {
-      setStageText('正在分析目录结构…');
+    let targetFolders: FlatFolderOption[] = flatFolders;
+    const runAuditScope = activeScope.id === '__all__' && optAudit;
+
+    if (runAuditScope && auditFolders.length > 0) {
+      setStageText('正在深度思考目录结构…');
       const auditRes = await auditFolderStructure({
         ai,
         rootId,
@@ -376,21 +321,35 @@ export function UnifiedOrganizeTab({
         signal: ac.signal,
       });
       foundAudit = auditRes.suggestions.length;
+      setAuditSummary(auditRes.summary);
       setAuditRows(auditRes.suggestions.map((s) => ({ ...s, selected: true })));
+      targetFolders = buildProjectedFolders(flatFolders, auditRes.suggestions, rootId);
       if (foundAudit > 0) setActiveCat('folders');
     }
 
-    if (activeScope.items.length > 0) {
-      setStageText(`正在分析书签命名与归类 0 / ${activeScope.items.length}…`);
+    // 跳过重复待删书签，节省 token 且避免同条目同时出现在两个分类中
+    const itemsForAi = activeScope.items.filter((it) => !dupDropIds.has(it.id));
+
+    if ((optRename || optCategory) && itemsForAi.length > 0) {
+      const actionLabel =
+        optRename && optCategory
+          ? '命名与归类'
+          : optRename
+            ? '命名优化'
+            : '分类归档';
+      setStageText(`正在深度思考${actionLabel} 0 / ${itemsForAi.length}…`);
       await batchSuggestRenames({
         ai,
-        items: activeScope.items,
-        includeCategory: flatFolders.length > 0,
-        folders: flatFolders,
-        batchSize: 15,
+        items: itemsForAi,
+        includeRename: optRename,
+        includeCategory: optCategory && targetFolders.length > 0,
+        folders: targetFolders,
+        batchSize: 30,
+        concurrency: 2,
+        thinking: true,
         signal: ac.signal,
         onProgress: (done, total, batch) => {
-          setStageText(`正在分析书签命名与归类 ${done} / ${total}…`);
+          setStageText(`正在深度思考${actionLabel} ${done} / ${total}…`);
           foundRename += batch.filter((b) => b.changed).length;
           setRenameRows((prev) => [
             ...prev,
@@ -412,81 +371,22 @@ export function UnifiedOrganizeTab({
     setPhase('review');
   };
 
-  /** 入口 2：整理外部导入内容（自动识别格式 + AI 命名归类 + 自动比对已有书签去重） */
-  const runExternalOrganize = async (ac: AbortController) => {
-    const trimmed = extRawText.trim();
-    if (!trimmed) return;
-
-    setExtRows([]);
-    setExtRawParsed(null);
-    setExtWriteMode('merge');
-    setStageText('正在识别内容格式…');
-
-    const detected = detectAndParseImport(trimmed);
-    setExtFormat(detected.format);
-
-    let parsedData: ParsedImportData | null = null;
-
-    // 自由文本或无目录结构的纯链接清单：优先用 AI 自动提取、起名并归入现有目录
-    const shouldUseAi =
-      aiReady &&
-      (detected.format === 'freetext' ||
-        (detected.format === 'markdown' && detected.result.ok && detected.result.data.folders.length === 0));
-
-    if (shouldUseAi) {
-      const granted = await requestDeepSeekPermission();
-      if (granted) {
-        setStageText('AI 正在提取链接并匹配你的现有目录…');
-        const aiItems = await parseImportTextWithAi({
-          ai,
-          rawText: trimmed,
-          existingFolders: existingFolderLabels,
-          signal: ac.signal,
-        });
-        const built = buildParsedImportFromPathItems(aiItems);
-        if (built.ok) parsedData = built.data;
-      }
-    }
-
-    if (!parsedData) {
-      if (!detected.result.ok) {
-        setErrorMsg(detected.result.error);
-        setPhase('idle');
-        return;
-      }
-      parsedData = detected.result.data;
-    }
-
-    const candidates = buildExternalCandidates(parsedData, rootId, flatFolders, existingUrlsMap);
-    if (candidates.length === 0) {
-      setErrorMsg('未识别到有效的 http/https 书签链接');
-      setPhase('idle');
-      return;
-    }
-
-    setExtRawParsed(parsedData);
-    setExtRows(candidates);
-    setExtHideDups(candidates.some((c) => !c.isDuplicate));
-    setPhase('review');
-  };
-
   const handleStart = async () => {
     abortRef.current?.abort();
+    setErrorMsg('');
+
     const ac = new AbortController();
     abortRef.current = ac;
-
-    setErrorMsg('');
     setPhase('running');
 
     try {
-      if (source === 'existing') await runExistingOrganize(ac);
-      else await runExternalOrganize(ac);
+      await runExistingOrganize(ac);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setPhase(source === 'external' ? 'idle' : 'review');
+        setPhase('review');
       } else {
         setErrorMsg(err instanceof Error ? err.message : '分析过程出错');
-        setPhase(source === 'external' ? 'idle' : 'review');
+        setPhase('review');
       }
     } finally {
       abortRef.current = null;
@@ -501,52 +401,19 @@ export function UnifiedOrganizeTab({
     setErrorMsg('');
 
     try {
-      if (source === 'external') {
-        if (extWriteMode === 'replace' && extRawParsed) {
-          await saveSnapshot(rootId, favorites, '外部备份替换前');
-          const res = await applyImport(rootId, extRawParsed, 'replace', favorites, true);
-          onReplaced(res);
-          return;
-        }
-
-        const chosen = extRows.filter((r) => r.selected && r.draftTitle.trim());
-        if (chosen.length === 0) {
-          setPhase('review');
-          return;
-        }
-        await saveSnapshot(rootId, favorites, '外部导入整理前');
-        const count = await applyExternalImports(
-          rootId,
-          chosen.map((r) => ({ title: r.draftTitle, url: r.url, folderTarget: r.draftFolderTarget })),
-          flatFolders,
-        );
-        onApplied(`已整理并导入 ${count} 条书签（已存历史快照）`);
-        return;
-      }
-
       if (existingCounts.totalSelected === 0) {
         setPhase('review');
         return;
       }
 
-      await saveSnapshot(rootId, favorites, '智能整理前');
-      const summaryParts: string[] = [];
-      const removedIds = new Set<string>();
+      await saveSnapshot(rootId, '智能整理前');
 
-      const dupActions: DuplicateCleanupAction[] = [];
+      const dupDeleteIds: string[] = [];
       for (const st of dupStates) {
         for (const entry of st.group.entries) {
           if (entry.id === st.keepId) continue;
-          const choice = st.choices[entry.id];
-          if (!choice?.selected) continue;
-          dupActions.push({ id: entry.id, url: entry.url, action: choice.action });
-          if (choice.action === 'delete') removedIds.add(entry.id);
+          if (st.selectedDelete[entry.id]) dupDeleteIds.push(entry.id);
         }
-      }
-      if (dupActions.length > 0) {
-        const res = await applyDuplicateCleanup(rootId, dupActions);
-        if (res.deleted > 0) summaryParts.push(`清理 ${res.deleted} 条重复`);
-        if (res.movedToFav > 0) summaryParts.push(`移回 ${res.movedToFav} 条收藏`);
       }
 
       const renameChanges = renameRows
@@ -559,25 +426,33 @@ export function UnifiedOrganizeTab({
           originalFolderId: r.originalFolderId,
           nextFolderId: r.draftFolderId,
         }));
-      if (renameChanges.length > 0) {
-        const ok = await applyBookmarkRenames(rootId, renameChanges, true, removedIds);
-        if (ok > 0) summaryParts.push(`优化 ${ok} 条书签`);
-      }
 
       const selectedAudit = auditRows.filter((r) => r.selected);
-      if (selectedAudit.length > 0) {
-        const ok = await applyFolderAudit(rootId, selectedAudit, favorites, true);
-        if (ok > 0) summaryParts.push(`调整 ${ok} 项目录`);
-      }
 
-      onApplied(summaryParts.length > 0 ? `已${summaryParts.join('，')}（已存历史快照）` : '已完成整理');
+      const res = await applyUnifiedOrganizePlan({
+        rootId,
+        dupDeleteIds,
+        auditSuggestions: selectedAudit,
+        renameChanges,
+      });
+
+      const summaryParts: string[] = [];
+      if (res.deletedDup > 0) summaryParts.push(`清理 ${res.deletedDup} 条重复`);
+      if (res.auditApplied > 0) summaryParts.push(`调整 ${res.auditApplied} 项目录`);
+      if (res.renamedOrMoved > 0) summaryParts.push(`优化 ${res.renamedOrMoved} 条书签`);
+
+      setPhase('idle');
+      setAuditSummary('');
+      setDupStates([]);
+      setAuditRows([]);
+      setRenameRows([]);
+      onApplied(summaryParts.length > 0 ? `已${summaryParts.join('，')}（已存备份快照）` : '已完成整理');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '部分写入失败，可在「历史快照」中还原');
+      setErrorMsg(err instanceof Error ? err.message : '部分写入失败，可在「备份快照」中还原');
       setPhase('review');
     }
   };
 
-  // 已有书签分类全选
   const isCurrentCatAllSelected = (() => {
     if (activeCat === 'bookmarks') {
       return visibleRenameRows.length > 0 && visibleRenameRows.every((r) => r.selected);
@@ -601,11 +476,11 @@ export function UnifiedOrganizeTab({
     }
     setDupStates((prev) =>
       prev.map((st) => {
-        const nextChoices: Record<string, DupEntryChoice> = {};
-        for (const [id, c] of Object.entries(st.choices)) {
-          nextChoices[id] = { ...c, selected: next };
+        const nextDel: Record<string, boolean> = {};
+        for (const id of Object.keys(st.selectedDelete)) {
+          nextDel[id] = next;
         }
-        return { ...st, choices: nextChoices };
+        return { ...st, selectedDelete: nextDel };
       }),
     );
   };
@@ -615,14 +490,10 @@ export function UnifiedOrganizeTab({
       prev.map((st) => {
         if (st.group.key !== groupKey || st.keepId === nextKeepId) return st;
         const oldKeepId = st.keepId;
-        const oldChoice = st.choices[nextKeepId];
-        const nextChoices: Record<string, DupEntryChoice> = { ...st.choices };
-        delete nextChoices[nextKeepId];
-        nextChoices[oldKeepId] = {
-          selected: true,
-          action: oldChoice?.action === 'restore_favorite' ? 'restore_favorite' : 'delete',
-        };
-        return { ...st, keepId: nextKeepId, choices: nextChoices };
+        const nextDel: Record<string, boolean> = { ...st.selectedDelete };
+        delete nextDel[nextKeepId];
+        nextDel[oldKeepId] = true;
+        return { ...st, keepId: nextKeepId, selectedDelete: nextDel };
       }),
     );
   };
@@ -631,50 +502,17 @@ export function UnifiedOrganizeTab({
     setDupStates((prev) =>
       prev.map((st) => {
         if (st.group.key !== groupKey) return st;
-        const cur = st.choices[entryId];
-        if (!cur) return st;
-        return { ...st, choices: { ...st.choices, [entryId]: { ...cur, selected } } };
+        if (!(entryId in st.selectedDelete)) return st;
+        return { ...st, selectedDelete: { ...st.selectedDelete, [entryId]: selected } };
       }),
     );
   };
 
-  const handleChangeDupAction = (groupKey: string, entryId: string, action: DuplicateAction) => {
-    setDupStates((prev) =>
-      prev.map((st) => {
-        if (st.group.key !== groupKey) return st;
-        const nextChoices: Record<string, DupEntryChoice> = {};
-        for (const [id, c] of Object.entries(st.choices)) {
-          if (id === entryId) {
-            nextChoices[id] = { selected: true, action };
-          } else if (action === 'restore_favorite' && c.action === 'restore_favorite') {
-            nextChoices[id] = { ...c, action: 'delete' };
-          } else {
-            nextChoices[id] = c;
-          }
-        }
-        return { ...st, choices: nextChoices };
-      }),
-    );
-  };
+  const showCategoryBar =
+    phase === 'review' || dupStates.length > 0 || auditRows.length > 0 || renameRows.length > 0;
 
-  const showExistingCategoryBar =
-    source === 'existing' &&
-    (phase === 'review' || dupStates.length > 0 || auditRows.length > 0 || renameRows.length > 0);
-
-  const showExternalSubBar = source === 'external' && phase === 'review' && extRows.length > 0;
-
-  const canStart =
-    source === 'existing' ? Boolean(activeScope) : Boolean(extRawText.trim());
-
-  const canApply =
-    source === 'existing'
-      ? existingCounts.totalSelected > 0
-      : extWriteMode === 'replace'
-        ? Boolean(extRawParsed)
-        : extCounts.selected > 0;
-
-  const allowFullReplace =
-    source === 'external' && (extFormat === 'json' || extFormat === 'html') && Boolean(extRawParsed);
+  const canStart = Boolean(activeScope);
+  const canApply = existingCounts.totalSelected > 0;
 
   const currentCatHasItems =
     (activeCat === 'bookmarks' && visibleRenameRows.length > 0) ||
@@ -682,35 +520,12 @@ export function UnifiedOrganizeTab({
     (activeCat === 'duplicates' && dupStates.length > 0);
 
   const renderMainBody = () => {
-    if (source === 'external') {
-      if (phase === 'running') {
-        return (
-          <div className="h-full flex flex-col items-center justify-center p-8 gap-2 text-xs text-ink2">
-            <Loader2 className="w-5 h-5 animate-spin text-accent" />
-            <span>{stageText || '正在解析外部书签…'}</span>
-          </div>
-        );
-      }
-      return (
-        <ExternalReviewList
-          rows={extRows}
-          rootId={rootId}
-          flatFolders={flatFolders}
-          hideDuplicates={extHideDups}
-          disabled={phase === 'applying' || extWriteMode === 'replace'}
-          onChangeRow={(uid, patch) =>
-            setExtRows((prev) => prev.map((r) => (r.uid === uid ? { ...r, ...patch } : r)))
-          }
-        />
-      );
-    }
-
     if (activeCat === 'folders') {
       if (auditRows.length === 0) {
         return (
           <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-1.5 text-xs text-ink3">
             <CheckCircle2 className="w-5 h-5 text-emerald mb-1" />
-            <span>当前目录结构很清晰，没有需要合并、改名或清理的目录。</span>
+            <span>当前目录结构很清晰，没有需要调整的目录。</span>
           </div>
         );
       }
@@ -721,18 +536,20 @@ export function UnifiedOrganizeTab({
             const movedItems =
               row.type === 'merge' && row.sourceId
                 ? folderItemsMap.get(row.sourceId) || []
-                : row.type === 'create' && row.moveBookmarkIds?.length
-                  ? row.moveBookmarkIds
-                      .map((id) => bookmarkById.get(id))
-                      .filter((x): x is BookmarkItem => Boolean(x))
-                  : [];
+                : row.type === 'move_folder' && row.folderId
+                  ? folderItemsMap.get(row.folderId) || []
+                  : row.type === 'create' && row.moveBookmarkIds?.length
+                    ? row.moveBookmarkIds
+                        .map((id) => bookmarkById.get(id))
+                        .filter((x): x is BookmarkItem => Boolean(x))
+                    : [];
 
             return (
               <div
                 key={row.uid}
                 className={cn(
-                  'flex items-start gap-3 px-5 py-3.5 transition-colors',
-                  row.selected ? 'bg-surface' : 'bg-background/60 opacity-60',
+                  'flex items-start gap-3 px-6 py-3.5 transition-colors bg-surface',
+                  !row.selected && 'opacity-55',
                 )}
               >
                 <Checkbox
@@ -781,6 +598,20 @@ export function UnifiedOrganizeTab({
                       </div>
                     )}
 
+                    {row.type === 'move_folder' && (
+                      <div className="flex flex-wrap items-center gap-2 text-[13px] min-w-0">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-hover text-ink2">
+                          <Folder className="w-3.5 h-3.5 shrink-0" />
+                          {row.folderPath}
+                        </span>
+                        <ArrowRight className="w-3.5 h-3.5 text-ink3 shrink-0" />
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-accent-soft text-ink font-semibold">
+                          <Folder className="w-3.5 h-3.5 text-accent shrink-0" />
+                          {row.targetParentPath} / {row.folderPath?.split(' / ').pop()}
+                        </span>
+                      </div>
+                    )}
+
                     {row.type === 'create' && (
                       <span className="inline-flex items-center gap-1.5 text-[13px] px-2 py-0.5 bg-emerald-soft text-ink font-semibold">
                         <FolderPlus className="w-3.5 h-3.5 text-emerald shrink-0" />
@@ -796,6 +627,9 @@ export function UnifiedOrganizeTab({
                       items={movedItems}
                       emptyText="该目录下暂无书签，将直接移除空目录"
                     />
+                  )}
+                  {row.type === 'move_folder' && movedItems.length > 0 && (
+                    <AffectedBookmarkList items={movedItems} />
                   )}
                   {row.type === 'create' && movedItems.length > 0 && (
                     <AffectedBookmarkList items={movedItems} />
@@ -815,7 +649,7 @@ export function UnifiedOrganizeTab({
             <CheckCircle2 className="w-5 h-5 text-emerald mb-1" />
             <span>
               {phase === 'running'
-                ? '正在分析书签名称与分类…'
+                ? '正在深度思考书签名称与分类…'
                 : renameRows.length > 0
                   ? `这 ${renameRows.length} 条书签的名称与分类都很整齐。`
                   : '暂无书签命名或归类建议。'}
@@ -826,191 +660,189 @@ export function UnifiedOrganizeTab({
       return (
         <div className="divide-y divide-line">
           {visibleRenameRows.map((row) => {
-              const titleMod = row.draftTitle.trim() !== row.originalTitle;
-              const folderMod = row.draftFolderId !== row.originalFolderId;
-              const isMod = titleMod || folderMod;
-              const nextFolderLabel =
-                row.draftFolderId === rootId
-                  ? '未分组'
-                  : folderPathById.get(row.draftFolderId) || row.originalFolderPath;
+            const titleMod = row.draftTitle.trim() !== row.originalTitle;
+            const folderMod = row.draftFolderId !== row.originalFolderId;
+            const isMod = titleMod || folderMod;
+            const nextFolderLabel =
+              row.draftFolderId === rootId
+                ? '书签栏根目录'
+                : folderPathById.get(row.draftFolderId) || row.originalFolderPath;
 
-              return (
-                <div
-                  key={row.id}
-                  className={cn(
-                    'grid grid-cols-[20px_minmax(0,1fr)_20px_minmax(0,1.25fr)_32px] items-center gap-3 px-5 py-2.5 transition-colors',
-                    row.selected ? 'bg-surface' : 'bg-background/50 opacity-60',
-                  )}
-                >
-                  <Checkbox
-                    checked={row.selected}
-                    disabled={phase === 'applying'}
-                    onCheckedChange={(checked) =>
-                      setRenameRows((prev) =>
-                        prev.map((x) => (x.id === row.id ? { ...x, selected: checked } : x)),
-                      )
-                    }
-                    aria-label={`选择 ${row.originalTitle}`}
-                  />
+            return (
+              <div
+                key={row.id}
+                className={cn(
+                  'grid grid-cols-[20px_minmax(0,1fr)_20px_minmax(0,1.25fr)_32px] items-center gap-3 px-6 py-2.5 transition-colors bg-surface',
+                  !row.selected && 'opacity-55',
+                )}
+              >
+                <Checkbox
+                  checked={row.selected}
+                  disabled={phase === 'applying'}
+                  onCheckedChange={(checked) =>
+                    setRenameRows((prev) =>
+                      prev.map((x) => (x.id === row.id ? { ...x, selected: checked } : x)),
+                    )
+                  }
+                  aria-label={`选择 ${row.originalTitle}`}
+                />
 
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Favicon url={row.url} fallbackText={row.originalTitle} className="w-6 h-6 p-0.5 text-[11px] shrink-0" />
-                    <div className="min-w-0">
-                      <div
-                        className={cn(
-                          'text-[12.5px] truncate',
-                          titleMod ? 'text-ink3 line-through' : 'text-ink',
-                        )}
-                        title={row.originalTitle}
-                      >
-                        {row.originalTitle}
-                      </div>
-                      <div
-                        className={cn('text-[11px] truncate text-ink3', folderMod && 'line-through')}
-                        title={row.originalFolderPath}
-                      >
-                        {row.originalFolderPath}
-                      </div>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Favicon url={row.url} fallbackText={row.originalTitle} className="w-6 h-6 p-0.5 text-[11px] shrink-0" />
+                  <div className="min-w-0">
+                    <div
+                      className={cn(
+                        'text-[12.5px] truncate',
+                        titleMod ? 'text-ink3 line-through' : 'text-ink',
+                      )}
+                      title={row.originalTitle}
+                    >
+                      {row.originalTitle}
+                    </div>
+                    <div
+                      className={cn('text-[11px] truncate text-ink3', folderMod && 'line-through')}
+                      title={row.originalFolderPath}
+                    >
+                      {row.originalFolderPath}
                     </div>
                   </div>
+                </div>
 
-                  <ArrowRight className="w-3.5 h-3.5 text-ink3 shrink-0" />
+                <ArrowRight className="w-3.5 h-3.5 text-ink3 shrink-0" />
 
-                  <div className="min-w-0 space-y-1.5">
-                    {titleMod || row.editingTitle ? (
-                      <div className="flex items-center gap-1.5">
-                        <Badge variant="info" className="shrink-0">
-                          改名
-                        </Badge>
-                        <Input
-                          value={row.draftTitle}
-                          disabled={phase === 'applying'}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setRenameRows((prev) =>
-                              prev.map((x) =>
-                                x.id === row.id
-                                  ? {
-                                      ...x,
-                                      draftTitle: val,
-                                      selected:
-                                        val.trim() !== x.originalTitle ||
-                                        x.draftFolderId !== x.originalFolderId,
-                                    }
-                                  : x,
-                              ),
-                            );
-                          }}
-                          className="h-7 text-xs border-accent-line"
-                        />
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
+                <div className="min-w-0 space-y-1.5">
+                  {titleMod || row.editingTitle ? (
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant="info" className="shrink-0">
+                        改名
+                      </Badge>
+                      <Input
+                        value={row.draftTitle}
                         disabled={phase === 'applying'}
-                        onClick={() =>
-                          setRenameRows((prev) =>
-                            prev.map((x) => (x.id === row.id ? { ...x, editingTitle: true } : x)),
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 text-xs text-ink3 hover:text-ink cursor-pointer"
-                      >
-                        <span>名称不变</span>
-                        <Pencil className="w-3 h-3 opacity-60" />
-                      </button>
-                    )}
-
-                    {folderMod || row.editingFolder ? (
-                      <div className="flex items-center gap-1.5">
-                        <Badge variant="warning" className="shrink-0">
-                          移至
-                        </Badge>
-                        {flatFolders.length > 0 ? (
-                          <NativeSelect
-                            aria-label="目标分组"
-                            value={row.draftFolderId}
-                            disabled={phase === 'applying'}
-                            onChange={(e) => {
-                              const fid = e.target.value;
-                              setRenameRows((prev) =>
-                                prev.map((x) =>
-                                  x.id === row.id
-                                    ? {
-                                        ...x,
-                                        draftFolderId: fid,
-                                        selected:
-                                          x.draftTitle.trim() !== x.originalTitle ||
-                                          fid !== x.originalFolderId,
-                                      }
-                                    : x,
-                                ),
-                              );
-                            }}
-                            className="h-7 text-xs py-0 border-amber-line"
-                          >
-                            {row.originalFolderId === rootId && (
-                              <option value={rootId}>未分组（保持原位）</option>
-                            )}
-                            {flatFolders.map((f) => (
-                              <option key={f.id} value={f.id}>
-                                {f.pathLabel}
-                              </option>
-                            ))}
-                          </NativeSelect>
-                        ) : (
-                          <span className="text-xs text-ink">{nextFolderLabel}</span>
-                        )}
-                      </div>
-                    ) : (
-                      flatFolders.length > 0 && (
-                        <button
-                          type="button"
-                          disabled={phase === 'applying'}
-                          onClick={() =>
-                            setRenameRows((prev) =>
-                              prev.map((x) => (x.id === row.id ? { ...x, editingFolder: true } : x)),
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 text-[11.5px] text-ink3 hover:text-ink cursor-pointer"
-                        >
-                          <span>目录不变</span>
-                          <Pencil className="w-3 h-3 opacity-60" />
-                        </button>
-                      )
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-end">
-                    {isMod && (
-                      <button
-                        type="button"
-                        title="还原该条"
-                        disabled={phase === 'applying'}
-                        onClick={() =>
+                        onChange={(e) => {
+                          const val = e.target.value;
                           setRenameRows((prev) =>
                             prev.map((x) =>
                               x.id === row.id
                                 ? {
                                     ...x,
-                                    draftTitle: x.originalTitle,
-                                    draftFolderId: x.originalFolderId,
-                                    editingTitle: false,
-                                    editingFolder: false,
-                                    selected: false,
+                                    draftTitle: val,
+                                    selected:
+                                      val.trim() !== x.originalTitle ||
+                                      x.draftFolderId !== x.originalFolderId,
                                   }
                                 : x,
                             ),
+                          );
+                        }}
+                        className="h-7 text-xs border-accent-line"
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={phase === 'applying'}
+                      onClick={() =>
+                        setRenameRows((prev) =>
+                          prev.map((x) => (x.id === row.id ? { ...x, editingTitle: true } : x)),
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 text-xs text-ink3 hover:text-ink cursor-pointer"
+                    >
+                      <span>名称不变</span>
+                      <Pencil className="w-3 h-3 opacity-60" />
+                    </button>
+                  )}
+
+                  {folderMod || row.editingFolder ? (
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant="warning" className="shrink-0">
+                        移至
+                      </Badge>
+                      {selectableFolders.length > 0 ? (
+                        <NativeSelect
+                          aria-label="目标分组"
+                          value={row.draftFolderId}
+                          disabled={phase === 'applying'}
+                          onChange={(e) => {
+                            const fid = e.target.value;
+                            setRenameRows((prev) =>
+                              prev.map((x) =>
+                                x.id === row.id
+                                  ? {
+                                      ...x,
+                                      draftFolderId: fid,
+                                      selected:
+                                        x.draftTitle.trim() !== x.originalTitle ||
+                                        fid !== x.originalFolderId,
+                                    }
+                                  : x,
+                              ),
+                            );
+                          }}
+                          className="h-7 text-xs py-0 border-amber-line"
+                        >
+                          <option value={rootId}>书签栏根目录</option>
+                          {selectableFolders.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.pathLabel}
+                            </option>
+                          ))}
+                        </NativeSelect>
+                      ) : (
+                        <span className="text-xs text-ink">{nextFolderLabel}</span>
+                      )}
+                    </div>
+                  ) : (
+                    selectableFolders.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={phase === 'applying'}
+                        onClick={() =>
+                          setRenameRows((prev) =>
+                            prev.map((x) => (x.id === row.id ? { ...x, editingFolder: true } : x)),
                           )
                         }
-                        className="inline-flex items-center justify-center w-6 h-6 text-ink3 hover:text-ink hover:bg-hover cursor-pointer"
+                        className="inline-flex items-center gap-1.5 text-[11.5px] text-ink3 hover:text-ink cursor-pointer"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>目录不变</span>
+                        <Pencil className="w-3 h-3 opacity-60" />
                       </button>
-                    )}
-                  </div>
+                    )
+                  )}
                 </div>
-              );
-            })}
+
+                <div className="flex items-center justify-end">
+                  {isMod && (
+                    <button
+                      type="button"
+                      title="还原该条"
+                      disabled={phase === 'applying'}
+                      onClick={() =>
+                        setRenameRows((prev) =>
+                          prev.map((x) =>
+                            x.id === row.id
+                              ? {
+                                  ...x,
+                                  draftTitle: x.originalTitle,
+                                  draftFolderId: x.originalFolderId,
+                                  editingTitle: false,
+                                  editingFolder: false,
+                                  selected: false,
+                                }
+                              : x,
+                          ),
+                        )
+                      }
+                      className="inline-flex items-center justify-center w-6 h-6 text-ink3 hover:text-ink hover:bg-hover cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       );
     }
@@ -1026,216 +858,167 @@ export function UnifiedOrganizeTab({
 
     return (
       <div className="divide-y divide-line">
-        {dupStates.map((st) => {
-          const canRestoreToFav = st.group.scope === 'folder' && !st.group.inRoot;
-          return (
-            <div key={st.group.key} className="px-5 py-3 space-y-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Favicon
-                  url={st.group.url}
-                  fallbackText={st.group.entries[0]?.title || st.group.host}
-                  className="w-5 h-5 p-0.5 text-[10px]"
-                />
-                <span className="text-[12.5px] font-medium text-ink truncate">
-                  {st.group.entries[0]?.title || st.group.host}
-                </span>
-                <span className="text-[11px] font-mono text-ink3 truncate">{st.group.host}</span>
-              </div>
-
-              <div className="space-y-1 pl-7">
-                {st.group.entries.map((entry) => {
-                  const isKeep = entry.id === st.keepId;
-                  const choice = st.choices[entry.id];
-                  return (
-                    <div
-                      key={entry.id}
-                      className={cn(
-                        'flex items-center justify-between gap-2 px-2.5 py-1.5 border border-line text-xs',
-                        isKeep ? 'bg-surface' : choice?.selected ? 'bg-background' : 'bg-background opacity-55',
-                      )}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        {isKeep ? (
-                          <Badge variant="success">保留</Badge>
-                        ) : (
-                          <Checkbox
-                            checked={Boolean(choice?.selected)}
-                            disabled={phase === 'applying'}
-                            onCheckedChange={(checked) => handleToggleDupEntry(st.group.key, entry.id, checked)}
-                            aria-label={`处理 ${entry.title}`}
-                          />
-                        )}
-                        <span className="text-ink2 truncate" title={entry.folderPath}>
-                          {entry.folderPath}
-                        </span>
-                        <span className="text-ink3 truncate" title={entry.title}>
-                          · {entry.title}
-                        </span>
-                        {entry.dateAdded > 0 && (
-                          <span className="text-[11px] font-mono text-ink3 shrink-0 tabular-nums">
-                            {formatShortDate(entry.dateAdded)}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {!isKeep && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={phase === 'applying'}
-                              onClick={() => handleSetDupKeep(st.group.key, entry.id)}
-                              className="px-1.5 py-0.5 text-[11px] text-ink3 hover:text-ink hover:bg-hover cursor-pointer"
-                            >
-                              改为保留
-                            </button>
-                            {canRestoreToFav ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={phase === 'applying'}
-                                  onClick={() => handleChangeDupAction(st.group.key, entry.id, 'restore_favorite')}
-                                  className={cn(
-                                    'inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] border cursor-pointer',
-                                    choice?.action === 'restore_favorite'
-                                      ? 'border-amber-line bg-amber-soft text-amber'
-                                      : 'border-transparent text-ink3 hover:text-ink hover:bg-hover',
-                                  )}
-                                >
-                                  <Star className="w-3 h-3" />
-                                  移回收藏
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={phase === 'applying'}
-                                  onClick={() => handleChangeDupAction(st.group.key, entry.id, 'delete')}
-                                  className={cn(
-                                    'inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] border cursor-pointer',
-                                    choice?.action !== 'restore_favorite'
-                                      ? 'border-danger-line bg-danger-soft text-danger'
-                                      : 'border-transparent text-ink3 hover:text-ink hover:bg-hover',
-                                  )}
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  删除
-                                </button>
-                              </>
-                            ) : (
-                              choice?.selected && <Badge variant="danger">将删除</Badge>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+        {dupStates.map((st) => (
+          <div key={st.group.key} className="px-6 py-3 space-y-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Favicon
+                url={st.group.url}
+                fallbackText={st.group.entries[0]?.title || st.group.host}
+                className="w-5 h-5 p-0.5 text-[10px]"
+              />
+              <span className="text-[12.5px] font-medium text-ink truncate">
+                {st.group.entries[0]?.title || st.group.host}
+              </span>
+              <span className="text-[11px] font-mono text-ink3 truncate">{st.group.host}</span>
             </div>
-          );
-        })}
+
+            <div className="space-y-1 pl-7">
+              {st.group.entries.map((entry) => {
+                const isKeep = entry.id === st.keepId;
+                const checked = Boolean(st.selectedDelete[entry.id]);
+                return (
+                  <div
+                    key={entry.id}
+                    className={cn(
+                      'flex items-center justify-between gap-2 px-2.5 py-1.5 border border-line bg-surface text-xs',
+                      !isKeep && !checked && 'opacity-55',
+                    )}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isKeep ? (
+                        <Badge variant="success">保留</Badge>
+                      ) : (
+                        <Checkbox
+                          checked={checked}
+                          disabled={phase === 'applying'}
+                          onCheckedChange={(val) => handleToggleDupEntry(st.group.key, entry.id, val)}
+                          aria-label={`删除重复项 ${entry.title}`}
+                        />
+                      )}
+                      <span className="text-ink2 truncate" title={entry.folderPath}>
+                        {entry.folderPath}
+                      </span>
+                      <span className="text-ink3 truncate" title={entry.title}>
+                        · {entry.title}
+                      </span>
+                      {entry.dateAdded > 0 && (
+                        <span className="text-[11px] font-mono text-ink3 shrink-0 tabular-nums">
+                          {formatShortDate(entry.dateAdded)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!isKeep && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={phase === 'applying'}
+                            onClick={() => handleSetDupKeep(st.group.key, entry.id)}
+                            className="px-1.5 py-0.5 text-[11px] text-ink3 hover:text-ink hover:bg-hover cursor-pointer"
+                          >
+                            改为保留
+                          </button>
+                          {checked && <Badge variant="danger">将删除</Badge>}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
       </div>
     );
   };
 
-  // 初始态：精致紧凑操作栏（所有控件统一 28px / h-7）+ 舒展内容区
   if (phase === 'idle') {
     return (
       <>
-        <div className="flex-none flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5 bg-background border-b border-line">
+        <div className="flex-none flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 bg-surface border-b border-line">
           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-            <Segmented<SourceMode>
-              aria-label="选择整理来源"
-              size="sm"
-              value={source}
-              options={[
-                { value: 'existing', label: '已有书签' },
-                { value: 'external', label: '外部内容' },
-              ]}
-              onChange={handleSwitchSource}
-            />
-
-            {source === 'existing' && (
-              <div className="w-[228px] max-sm:flex-1 shrink-0">
-                <NativeSelect
-                  aria-label="选择整理范围"
-                  value={scopeId}
-                  onChange={(e) => setScopeId(e.target.value)}
-                  className="h-[30px] text-xs py-0"
-                >
-                  {scopes.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.label}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </div>
-            )}
+            <div className="w-[216px] max-sm:flex-1 shrink-0">
+              <NativeSelect
+                aria-label="选择整理范围"
+                value={scopeId}
+                onChange={(e) => setScopeId(e.target.value)}
+              >
+                {scopes.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </NativeSelect>
+            </div>
 
             {!aiReady && (
               <button
                 type="button"
                 onClick={onOpenAiSettings}
-                className="text-xs text-accent hover:underline cursor-pointer"
+                className="text-xs text-ink2 underline underline-offset-4 decoration-line3 hover:text-ink cursor-pointer"
               >
-                未启用 AI · 去配置
+                未配置 API Key · 去设置
               </button>
             )}
           </div>
 
-          <Button size="sm" disabled={!canStart} onClick={handleStart}>
+          <Button disabled={!canStart} onClick={handleStart}>
             <Sparkles className="w-3.5 h-3.5" />
             开始整理
           </Button>
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:thin]">
-          {source === 'existing' ? (
-            <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
-              <Sparkles className="w-5 h-5 text-accent mb-1" />
-              <p className="m-0 text-[13px] font-medium text-ink">
-                一次性整理书签命名与归类、目录结构与重复项
-              </p>
-              <p className="m-0 max-w-[420px] text-xs leading-relaxed text-ink3">
-                选择整理范围后点击右上角「开始整理」，逐项核对后再写入；执行前自动保存历史快照。
-              </p>
-              {errorMsg && <Badge variant="danger" className="mt-2">{errorMsg}</Badge>}
-            </div>
-          ) : (
-            <ExternalInputArea
-              rawText={extRawText}
-              fileMeta={extFileMeta}
-              detectedFormat={liveExtProbe?.format ?? null}
-              disabled={busy}
-              errorMsg={errorMsg}
-              onTextChange={(val) => {
-                setExtRawText(val);
-                setErrorMsg('');
-              }}
-              onFileLoaded={(content, meta) => {
-                setExtRawText(content);
-                setExtFileMeta(meta);
-                setErrorMsg('');
-              }}
-              onClear={() => {
-                setExtRawText('');
-                setExtFileMeta(null);
-                setErrorMsg('');
-              }}
-            />
-          )}
+          <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-2">
+            <Sparkles className="w-5 h-5 text-ink2 mb-1" />
+            <p className="m-0 text-[13.5px] font-medium text-ink">
+              一次性整理书签命名与归类、目录结构与重复项
+            </p>
+            <p className="m-0 max-w-[440px] text-xs leading-relaxed text-ink3">
+              {aiReady
+                ? '已开启深度思考，支持浏览器原生多级目录与规范化去重；核对后再写入，执行前自动保存备份快照。'
+                : '未配置 API Key 时可进行本地规范化重复书签扫描；配置后启用 AI 深度整理。'}
+            </p>
+            {aiReady && (
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-5 text-xs text-ink2">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <Checkbox checked={optRename} onCheckedChange={setOptRename} />
+                  <span>优化名称</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <Checkbox checked={optCategory} onCheckedChange={setOptCategory} />
+                  <span>调整分类</span>
+                </label>
+                <label
+                  className={cn(
+                    'inline-flex items-center gap-1.5 select-none',
+                    activeScope?.id === '__all__' ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed',
+                  )}
+                  title={activeScope?.id === '__all__' ? undefined : '选择「全部书签」时启用目录结构整理'}
+                >
+                  <Checkbox
+                    checked={optAudit && activeScope?.id === '__all__'}
+                    disabled={activeScope?.id !== '__all__'}
+                    onCheckedChange={setOptAudit}
+                  />
+                  <span>整理目录</span>
+                </label>
+              </div>
+            )}
+            {errorMsg && <Badge variant="danger" className="mt-2">{errorMsg}</Badge>}
+          </div>
         </div>
       </>
     );
   }
 
-  // 分析 / 审查态：统一 30px 工具栏 + 纯净列表 + 32px 标准底栏按钮
   return (
     <>
-      <div className="flex-none flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-line bg-background text-xs">
+      <div className="flex-none flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-line bg-surface text-xs">
         <div className="flex items-center gap-2 min-w-0">
           <Button
             variant="outline"
-            size="sm"
             disabled={busy}
             onClick={() => {
               setPhase('idle');
@@ -1243,59 +1026,45 @@ export function UnifiedOrganizeTab({
             }}
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            重选来源
+            返回
           </Button>
 
           <span aria-hidden="true" className="w-px h-3.5 bg-line2" />
 
-          {source === 'existing' ? (
-            <div className="flex items-center gap-0.5">
-              {(
-                [
-                  { id: 'bookmarks', label: '书签优化', sel: existingCounts.renameSelected, total: existingCounts.renameChanged },
-                  { id: 'folders', label: '目录调整', sel: existingCounts.auditSelected, total: existingCounts.auditTotal },
-                  { id: 'duplicates', label: '重复书签', sel: existingCounts.dupSelected, total: existingCounts.dupTotal },
-                ] as const
-              ).map((item) => {
-                const active = activeCat === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setActiveCat(item.id)}
+          <div className="flex items-center gap-0.5">
+            {(
+              [
+                { id: 'bookmarks', label: '书签优化', sel: existingCounts.renameSelected, total: existingCounts.renameChanged },
+                { id: 'folders', label: '目录调整', sel: existingCounts.auditSelected, total: existingCounts.auditTotal },
+                { id: 'duplicates', label: '重复书签', sel: existingCounts.dupSelected, total: existingCounts.dupTotal },
+              ] as const
+            ).map((item) => {
+              const active = activeCat === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveCat(item.id)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 h-8 px-2.5 border text-[12.5px] cursor-pointer transition-colors',
+                    active
+                      ? 'border-line bg-hover text-ink font-semibold'
+                      : 'border-transparent text-ink2 hover:bg-hover/60 hover:text-ink',
+                  )}
+                >
+                  <span>{item.label}</span>
+                  <span
                     className={cn(
-                      'inline-flex items-center gap-1.5 h-[30px] px-2.5 border text-xs cursor-pointer transition-colors',
-                      active
-                        ? 'border-line2 bg-surface text-ink font-semibold'
-                        : 'border-transparent text-ink2 hover:bg-hover hover:text-ink',
+                      'font-mono tabular-nums text-[11px]',
+                      item.total > 0 ? 'text-accent' : 'text-ink3',
                     )}
                   >
-                    <span>{item.label}</span>
-                    <span
-                      className={cn(
-                        'font-mono tabular-nums text-[11px]',
-                        item.total > 0 ? 'text-accent' : 'text-ink3',
-                      )}
-                    >
-                      {item.total > 0 ? `${item.sel}/${item.total}` : '0'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="font-medium text-ink truncate">
-                {extFileMeta?.name || '外部粘贴内容'}
-              </span>
-              {showExternalSubBar && (
-                <span className="text-ink3 tabular-nums shrink-0">
-                  新增 {extCounts.newCount} 条
-                  {extCounts.dupCount > 0 ? ` · 已存在 ${extCounts.dupCount} 条` : ''}
-                </span>
-              )}
-            </div>
-          )}
+                    {item.total > 0 ? `${item.sel}/${item.total}` : '0'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
           {errorMsg && <Badge variant="danger">{errorMsg}</Badge>}
         </div>
@@ -1309,59 +1078,26 @@ export function UnifiedOrganizeTab({
                   <span>{stageText}</span>
                 </span>
               )}
-              <Button variant="danger-outline" size="sm" onClick={() => abortRef.current?.abort()}>
+              <Button variant="danger-outline" onClick={() => abortRef.current?.abort()}>
                 停止分析
               </Button>
             </>
           ) : (
             <>
-              {showExistingCategoryBar && activeCat === 'bookmarks' && renameRows.length > 0 && (
+              {showCategoryBar && activeCat === 'bookmarks' && renameRows.length > 0 && (
                 <label className="inline-flex items-center gap-1.5 mr-1 text-ink2 cursor-pointer select-none">
                   <Checkbox checked={onlyChanged} onCheckedChange={setOnlyChanged} />
                   <span>仅看改动</span>
                 </label>
               )}
 
-              {showExistingCategoryBar && currentCatHasItems && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={handleToggleCurrentCatAll}
-                >
+              {showCategoryBar && currentCatHasItems && (
+                <Button variant="outline" disabled={busy} onClick={handleToggleCurrentCatAll}>
                   {isCurrentCatAllSelected ? '取消全选' : '全选本类'}
                 </Button>
               )}
 
-              {showExternalSubBar && extCounts.dupCount > 0 && (
-                <label className="inline-flex items-center gap-1.5 mr-1 text-ink2 cursor-pointer select-none">
-                  <Checkbox checked={extHideDups} onCheckedChange={setExtHideDups} />
-                  <span>隐藏已存在</span>
-                </label>
-              )}
-
-              {showExternalSubBar && extCounts.visibleCount > 0 && extWriteMode === 'merge' && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => {
-                    const next = !extCounts.allVisibleSelected;
-                    setExtRows((prev) =>
-                      prev.map((r) => (extHideDups && r.isDuplicate ? r : { ...r, selected: next })),
-                    );
-                  }}
-                >
-                  {extCounts.allVisibleSelected ? '取消全选' : '全选'}
-                </Button>
-              )}
-
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!canStart || busy}
-                onClick={handleStart}
-              >
+              <Button variant="outline" disabled={!canStart || busy} onClick={handleStart}>
                 重新分析
               </Button>
             </>
@@ -1369,63 +1105,30 @@ export function UnifiedOrganizeTab({
         </div>
       </div>
 
-      {/* 纯净大列表区 */}
+      {auditSummary && (
+        <div className="flex-none px-5 py-2 border-b border-line bg-surface text-xs text-ink2 leading-relaxed">
+          <span className="text-ink3 mr-1.5">AI 诊断</span>
+          <span>{auditSummary}</span>
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:thin]">{renderMainBody()}</div>
 
-      {/* 底部执行栏（标准 default 32px 按钮） */}
-      <div className="flex-none flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 border-t border-line bg-background">
-        <div className="text-xs text-ink2">
-          {source === 'external' ? (
-            allowFullReplace ? (
-              <div className="flex flex-wrap items-center gap-4">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                  <input
-                    type="radio"
-                    name="ext-write-mode"
-                    checked={extWriteMode === 'merge'}
-                    disabled={busy}
-                    onChange={() => setExtWriteMode('merge')}
-                    className="accent-accent"
-                  />
-                  <span>智能并入现有目录（{extCounts.selected} 条）</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                  <input
-                    type="radio"
-                    name="ext-write-mode"
-                    checked={extWriteMode === 'replace'}
-                    disabled={busy}
-                    onChange={() => setExtWriteMode('replace')}
-                    className="accent-accent"
-                  />
-                  <span>整份替换当前目录（自动存快照）</span>
-                </label>
-              </div>
-            ) : (
-              <span>已选 {extCounts.selected} 条 · 执行前自动存历史快照</span>
-            )
-          ) : (
-            <span>已选 {existingCounts.totalSelected} 项 · 执行前自动存历史快照</span>
-          )}
+      <div className="flex-none flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 border-t border-line bg-surface">
+        <div className="text-xs text-ink3">
+          已选 <span className="font-mono text-ink2">{existingCounts.totalSelected}</span> 项 · 执行前自动保存备份快照
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button variant="outline" disabled={busy} onClick={onCancel}>
-            取消
-          </Button>
-          <Button disabled={!canApply || busy} onClick={handleApply}>
-            {phase === 'applying' ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                应用中…
-              </>
-            ) : source === 'external' && extWriteMode === 'replace' ? (
-              '替换当前目录'
-            ) : (
-              `应用修改（${source === 'external' ? extCounts.selected : existingCounts.totalSelected}）`
-            )}
-          </Button>
-        </div>
+        <Button disabled={!canApply || busy} onClick={handleApply}>
+          {phase === 'applying' ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              应用中…
+            </>
+          ) : (
+            `应用修改（${existingCounts.totalSelected}）`
+          )}
+        </Button>
       </div>
     </>
   );

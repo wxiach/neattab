@@ -14,6 +14,57 @@ const MULTI_TLD = new Set([
 ]);
 
 const REPLY_HASH_RE = /^#(reply|comment|floor|post|msg|c|r)[-_]?\d+$/i;
+const TRACKING_PARAM_RE =
+  /^(utm_[a-z0-9_]+|spm|spm_id_from|fbclid|gclid|msclkid|yclid|mc_cid|mc_eid|igshid|vd_source|share_source|share_medium|share_from|ref_src|ref_url)$/i;
+
+/**
+ * 生成用于去重比对的规范化 URL 键：
+ * - 统一 http/https 协议与大小写，忽略常见 www. 前缀和默认端口
+ * - 去除路径末尾多余斜杠
+ * - 去除常见追踪参数（utm_*、spm、fbclid 等）并对剩余参数排序
+ * - 保留 SPA 路由型 hash（如 #/dashboard），仅去掉空 hash、#top 与回帖锚点
+ */
+export function normalizeUrlForDedup(raw: string | undefined): string {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  try {
+    const u = new URL(input);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return input.toLowerCase();
+
+    const rawHost = u.hostname.toLowerCase();
+    const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(rawHost);
+    const host = !isIp ? rawHost.replace(/^www\./, '') : rawHost;
+    const port =
+      (u.protocol === 'http:' && u.port === '80') || (u.protocol === 'https:' && u.port === '443')
+        ? ''
+        : u.port;
+
+    const pathname = (u.pathname || '/').replace(/\/+$/, '') || '';
+
+    const keptParams: Array<[string, string]> = [];
+    u.searchParams.forEach((val, key) => {
+      if (!TRACKING_PARAM_RE.test(key)) {
+        keptParams.push([key, val]);
+      }
+    });
+    keptParams.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    const search = keptParams.length
+      ? `?${keptParams.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
+      : '';
+
+    let hash = '';
+    if (u.hash && u.hash !== '#' && !/^#top$/i.test(u.hash) && !REPLY_HASH_RE.test(u.hash)) {
+      // 保留 SPA 路由型或带路径结构的 hash，避免误把单页应用不同页面判重
+      if (u.hash.startsWith('#/') || u.hash.startsWith('#!/')) {
+        hash = u.hash.replace(/\/+$/, '');
+      }
+    }
+
+    return `${host}${port ? `:${port}` : ''}${pathname}${search}${hash}`;
+  } catch {
+    return input.toLowerCase();
+  }
+}
 
 const CONTENT_PATH_PATTERNS = [
   /^\/t\/\d+/i,
