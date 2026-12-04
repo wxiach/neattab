@@ -35,4 +35,4 @@
 
 1. 同步更新 `package.json` 和 `public/manifest.json` 的 `version`。
 2. 运行 `pnpm run build` 与 `pnpm test` 确认全部通过。
-3. 提交改动并推送 `main` 与 `vX.Y.Z` tag，将 `dist/*` 打包为 `neattab-vX.Y.Z.zip` 上传至对应 GitHub Release。
+3. 提交改动并推送 `main` 与 `vX.Y.Z` tag，将 `dist/*` 打包为 `puffin-vX.Y.Z.zip` 上传至对应 GitHub Release。
