@@ -25,7 +25,7 @@ export function PopupTopBar({
           alt="Puffin"
           className="w-[17px] h-[17px] shrink-0 select-none"
         />
-        <span className="text-[13px] font-semibold tracking-[-0.015em] text-ink truncate">
+        <span className="font-mono text-[13.5px] font-semibold tracking-[-0.02em] text-ink truncate">
           Puffin
         </span>
       </span>
